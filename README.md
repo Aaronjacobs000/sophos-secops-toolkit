@@ -38,7 +38,7 @@ Every screenshot here uses the built-in demo data. The tenants, people, devices 
 | Sign-ins | Where sign-ins come from, failures by reason, and sign-ins without MFA by app, OS, place and user (Fusion tenants) |
 | Sources | Events per data source over 7 days, the last event from each, quiet and missing sources, and unparsed volume (Fusion tenants) |
 | AI usage | What Sophos AI Defense saw in the last 7 days: AI apps and users flowing into blocked, warned or allowed, then apps and users by risk, the newest blocked and warned activity, policies and license |
-| Reports | Eight reports to run, preview and export as PDF or CSV |
+| Reports | Nine reports to run, preview and export as PDF or CSV |
 | Schema Atlas | Every Fusion and Data Lake field Sophos describes, searchable offline |
 
 ### Overview
@@ -89,7 +89,7 @@ AI apps on one side and users on the other, both meeting at what AI Defense did 
 
 ### Reports
 
-Eight reports with a preview, a PDF export (A4 or US Letter) and CSV export of any table.
+Nine reports with a preview, a PDF export (A4 or US Letter) and CSV export of any table.
 
 ![Reports](docs/screenshots/reports.png)
 
@@ -144,7 +144,7 @@ The toolkit asks Sophos who the credential belongs to (`GET /whoami/v1`) and set
 
 You can add more than one credential and switch between them in Setup. Setup also holds the case targets, the wall playlist, lobby privacy, the GeoIP download and the cache wipe.
 
-Read-Only should be enough for the REST APIs, which the toolkit only calls with GET. It has not been tested against the newer APIs the toolkit reads: the Data Lake query (the egress map), Fusion GraphQL (Cases v2 and detections), Search GraphQL (Sign-ins and Sources) and the AI Defense reads (which need AI Defense read permission, and a separate one for policies). If a screen shows "No access (HTTP 403)", that call needs a broader role. A broader role does not let the toolkit change anything, because the guard described below refuses every write whatever the role allows.
+Read-Only should be enough for the REST APIs, which the toolkit only calls with GET. It has not been tested against the newer APIs the toolkit reads: the Data Lake query (the egress map), Fusion GraphQL (Cases v2 and detections), Search GraphQL (Sign-ins and Sources), the AI Defense reads (which need AI Defense read permission, and a separate one for policies) and the identity reads (the identity threat posture report). If a screen shows "No access (HTTP 403)", that call needs a broader role. A broader role does not let the toolkit change anything, because the guard described below refuses every write whatever the role allows.
 
 ## What it reads, and why it can't change anything
 
@@ -162,16 +162,17 @@ Read-Only should be enough for the REST APIs, which the toolkit only calls with 
 | Search GraphQL | Sign-ins, MFA and data sources (Fusion tenants) |
 | AI Defense activity and policy reads | The AI usage screen |
 | Directory users | The user investigation report |
+| Identity, Identity Findings, Identity Posture and Dark Web Intelligence (Fusion GraphQL) | The identity threat posture report |
 
 Every request passes a guard ([`backend/src/sophos/guard.ts`](backend/src/sophos/guard.ts)) before it leaves your computer. The guard allows:
 
 - GET requests to Sophos API hosts.
 - The OAuth token request.
 - Data Lake query runs whose SQL starts with `SELECT` or `WITH`. The Data Lake query API only reads in any case.
-- Fusion GraphQL queries on a fixed allowlist. The detection query the reports use and the four AI Defense reads are allowed only as their exact documents, character for character.
+- Fusion GraphQL queries on a fixed allowlist. The detection query the reports use, the four AI Defense reads and the five identity reads are allowed only as their exact documents, character for character. No identity read selects a leaked password, masked or not.
 - Two Search GraphQL mutations, `CreateSearch` and `GetOrCreateSearch`, as their exact documents with a QL query as the only input. They start a search job, which Sophos runs and keeps for a while (30 days when tested). They change no setting, policy, case or device.
 
-Everything else is refused, including every other GraphQL mutation, AI Defense's settings mutation and policy writes, and any host that is not a Sophos API host. The only other host the toolkit can reach is `download.db-ip.com`, and only when you press the GeoIP download in Setup. A redirect from a Sophos host is refused, so the client secret and the token never go to an address the guard has not checked. The vendored API client still contains write methods (device isolation, scans, case updates); the toolkit never calls them, and the guard would refuse them if it did. Tests check the guard.
+Everything else is refused, including every other GraphQL mutation, AI Defense's settings mutation and policy writes, the identity writes (finding status and VIP records), and any host that is not a Sophos API host. The only other host the toolkit can reach is `download.db-ip.com`, and only when you press the GeoIP download in Setup. A redirect from a Sophos host is refused, so the client secret and the token never go to an address the guard has not checked. The vendored API client still contains write methods (device isolation, scans, case updates); the toolkit never calls them, and the guard would refuse them if it did. Tests check the guard.
 
 Sophos enforces 100 calls a minute per credential and recommends no more than 1,000 an hour. The toolkit stays under 80 a minute and 900 an hour per credential, serves what is on screen first, and pauses the credential when Sophos answers 429. The budget meter in the header shows the last minute.
 
@@ -201,6 +202,7 @@ The Reports screen runs a report on one tenant or, where the report allows, all 
 | Detections and alerts | Detections by severity, title, source, MITRE ATT&CK technique and tactic, the users, devices and addresses they name, and product alerts | Detections v2 for one tenant (one call), the cache for all tenants |
 | Endpoint health and agent coverage | Health, staleness, tamper protection, agent versions, the devices to fix first, health check and licenses | The cache |
 | Sign-ins and MFA, Data source health | The Sign-ins and Sources screens as reports | The cache |
+| Identity threat posture | The identity risk score and its 30-day trend, open findings by severity and category, active accounts without MFA, admins, the riskiest identities, and breached credentials (Dark Web Intelligence), with no part of any password. A tenant without ITDR says so | Identity, Identity Findings, Identity Posture and Dark Web Intelligence GraphQL: 5 calls on a small tenant (one more per 1,000 identities or open findings, or per 500 breached credentials), 1 on a tenant without ITDR |
 
 `scripts/report.mjs` runs any report on demo data with no server and writes its PDF and CSV files (see [Development](#development)).
 
@@ -277,6 +279,7 @@ If you open the toolkit to other machines, put HTTPS in front of it (a reverse p
 - The sign-in map places public source IPs with DB-IP City Lite (Setup). Private and internal addresses are counted but not placed.
 - AI Defense counts cover the last 7 days. One AI Defense activity can gather several related events. The API has no count of which person used which app, so the AI usage flow shows apps and users each against the outcome, not apps against people.
 - PDFs print Western European text in Helvetica, which every PDF reader has. A word with a Latin letter Helvetica lacks (č, ł, ő, ş, Vietnamese and the like) prints whole in bundled Noto Sans, and Chinese, Japanese, Korean, Thai, Cyrillic, Greek, Arabic and Hebrew text in bundled Noto fonts, each embedded with only the characters the report uses. Other scripts (Devanagari, Tamil, Khmer and the like), emoji and CJK ideographs outside the main Unicode block (Extension A and beyond) still print as "?". Japanese kanji take the Simplified Chinese letterforms, and bold Chinese, Japanese or Korean is the regular weight drawn heavier. Copying Arabic, or a few accented letters (ẹ, ị, ọ, ụ), out of a PDF is exact in Chrome, Edge and Acrobat; other viewers can drop or change a letter or its accent. The CSV export keeps every character.
+- The identity threat posture report counts MFA only where the provider reports it: on-premises Active Directory has no MFA setting, so its accounts are left out. Sophos's Identity Posture API returns only when its posture reports ran, not what they found. The report reads at most 10,000 identities, 3,000 open findings and 2,000 breached credentials, and says so when a tenant has more.
 - The Read-Only role has not been tested against the newer APIs listed under [Add a Sophos API credential](#add-a-sophos-api-credential).
 - Two calls are undocumented and may change without notice: `qlSchemaMapV1` (Fusion GraphQL), which built the Schema Atlas snapshot once (the app never calls it), and `tenant { centralTenant { xdrOwnership } }`, which decides whether a tenant's cases are on Fusion (Cases v2) or Classic (cases v1). If the second fails, the toolkit tries v2 and then v1.
 
