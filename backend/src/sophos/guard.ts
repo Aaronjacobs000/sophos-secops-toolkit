@@ -8,8 +8,8 @@
  *   - GET and HEAD only, apart from these POSTs: the OAuth token request,
  *     starting an XDR Data Lake query run (a SELECT), a Fusion GraphQL query
  *     whose operation is on the allowlist below (or, for the reports' query
- *     and the AI Defense reads, that is the exact document below), and the
- *     two Search GraphQL mutations below;
+ *     and the AI Defense and identity reads, that is the exact document
+ *     below), and the two Search GraphQL mutations below;
  *   - those two mutations, CreateSearch and GetOrCreateSearch, start a search
  *     job (Sophos runs a QL query and keeps the rows for a while). They change
  *     no tenant setting, policy, case or device. They pass only as the exact
@@ -55,9 +55,10 @@ export const ALLOWED_GRAPHQL_OPERATIONS = new Set([
 /**
  * Queries allowed only as these exact documents, compared character for
  * character: a document with the same operation name and any other text is
- * refused. The reports' copy (reports/live.ts) and the AI Defense client's
- * copies must be identical; tests check that. No AI Defense write (the
- * settings mutation, any policy change) is on any list, so none can pass.
+ * refused. The reports' copy (reports/live.ts) and the AI Defense and
+ * identity clients' copies must be identical; tests check that. No AI
+ * Defense write (the settings mutation, any policy change) and no identity
+ * write (finding status, VIP records) is on any list, so none can pass.
  */
 export const EXACT_GRAPHQL_QUERIES: ReadonlyMap<string, string> = new Map([
   [
@@ -199,6 +200,98 @@ export const EXACT_GRAPHQL_QUERIES: ReadonlyMap<string, string> = new Map([
     "ToolkitAiDefensePolicies",
     `query ToolkitAiDefensePolicies {
   policies(first: 1) { totalCount enabledCount failedCount }
+}`,
+  ],
+  // The identity reads. The client's copies are in
+  // vendor/sophos-core/fusion/queries/identity.ts. None selects a leaked
+  // password, masked or not, and no identity write is on any list.
+  [
+    "ToolkitIdentityOverview",
+    `query ToolkitIdentityOverview {
+  identityProviders { id name type status createdAt disabledAt }
+  identityProviderHealthStatuses { provider health }
+  lastRanReportTime
+  allFindings: findingFacets(query: {}) { statuses { value count } }
+  openFindings: findingFacets(query: { statuses: [OPEN] }) {
+    severityLabel { value count }
+    categories { value count }
+    providerTypes { value count }
+  }
+}`,
+  ],
+  [
+    "ToolkitIdentityRisk",
+    `query ToolkitIdentityRisk {
+  findingOverallRisk(module: IDENTITY) { risk label findingCount percentChange calculatedAt }
+  findingOverallRiskOverTime(module: IDENTITY, timeRange: {}) {
+    entries { intervalStart intervalEnd risk label findingCount }
+  }
+}`,
+  ],
+  [
+    "ToolkitIdentities",
+    `query ToolkitIdentities($offset: Int!, $limit: Int!) {
+  identities(input: { offset: { offset: $offset, limit: $limit }, sortBy: RISK_SCORE_SEVERITY, sortOrder: DESC }) {
+    total
+    identities {
+      externalId
+      provider { id name type }
+      displayName
+      status
+      emails
+      userNames
+      isAdmin
+      isGuest
+      hasMfa
+      hasPasswordlessMfa
+      primaryMfaMethod
+      isCompromised
+      isVip
+      isAgent
+      riskScore
+      riskScoreSeverity
+      lastActiveAt
+      lastPasswordChangeAt
+    }
+  }
+}`,
+  ],
+  [
+    "ToolkitIdentityFindings",
+    `query ToolkitIdentityFindings($offset: Int64!, $limit: Int64!) {
+  findings(query: { statuses: [OPEN] }, sorting: { sortBy: SEVERITY, sortOrder: DESC }, paging: { offset: $offset, limit: $limit }) {
+    total
+    findings {
+      id
+      severity
+      severityLabel
+      isNew
+      firstSeen
+      lastSeen
+      primaryReference { derivedType displayName }
+      check { title category providerType }
+    }
+  }
+}`,
+  ],
+  [
+    "ToolkitIdentityBreaches",
+    `query ToolkitIdentityBreaches($offset: Int64!, $limit: Int64!) {
+  breaches(query: {}, sorting: { sortBy: PUBLISH_DATE, sortOrder: DESC }, paging: { offset: $offset, limit: $limit }) {
+    total
+    breaches {
+      username
+      domain
+      isActive
+      plaintextPassword
+      hashPassword
+      date
+      publishDate
+      inactiveAt
+      identity { externalId displayName provider { id } }
+      source { title breachDate }
+    }
+  }
 }`,
   ],
 ]);
@@ -346,6 +439,27 @@ export function allowedSearchMutation(body: unknown): string | null {
   return null;
 }
 
+/**
+ * The name of the exact query document the request body carries, character
+ * for character, or null when it carries none of them. Such a document was
+ * checked when it was written (tests prove each is one query and no
+ * mutation), so it is not parsed again: the identity reads pass an argument
+ * named query (findings(query: ...)), which the one-operation check below
+ * would count as a second operation. Throws when the document matches but
+ * anything else in the body does not.
+ */
+export function exactQuery(body: unknown): string | null {
+  if (!plainObject(body) || typeof body.query !== "string") return null;
+  for (const [name, document] of EXACT_GRAPHQL_QUERIES) {
+    if (body.query !== document) continue;
+    const { operationName, ...fields } = body;
+    if (Object.keys(fields).some((k) => k !== "query" && k !== "variables")) throw new ReadOnlyViolationError("a GraphQL request carries only query, variables and operationName");
+    if (operationName !== undefined && operationName !== null && operationName !== name) throw new ReadOnlyViolationError(`operationName must be ${name}`);
+    return name;
+  }
+  return null;
+}
+
 function bodyText(body: unknown): string {
   if (typeof body === "string") return body;
   if (body === undefined || body === null) return "";
@@ -407,6 +521,7 @@ export function assertReadOnly(input: string, init: globalThis.RequestInit = {},
       throw new ReadOnlyViolationError("a GraphQL request needs a JSON body");
     }
     if (allowedSearchMutation(parsed)) return url;
+    if (exactQuery(parsed)) return url;
     const operation = graphqlOperation(parsed?.query);
     const { operationName, ...fields } = (plainObject(parsed) ? parsed : {}) as Record<string, unknown>;
     if (Object.keys(fields).some((k) => k !== "query" && k !== "variables")) throw new ReadOnlyViolationError("a GraphQL request carries only query, variables and operationName");
@@ -444,7 +559,7 @@ export interface CallRecord {
 function operationOf(init: globalThis.RequestInit): string | undefined {
   try {
     const parsed = JSON.parse(bodyText(init.body)) as { query?: unknown };
-    return allowedSearchMutation(parsed) ?? graphqlOperation(parsed?.query);
+    return allowedSearchMutation(parsed) ?? exactQuery(parsed) ?? graphqlOperation(parsed?.query);
   } catch {
     return undefined;
   }

@@ -4,7 +4,7 @@
  * JSON model, so a scheduled run (phase 2) needs no browser to produce them.
  */
 
-export type ReportId = "user" | "logsearch" | "executive" | "cases" | "detections" | "endpoints" | "signins" | "sources";
+export type ReportId = "user" | "logsearch" | "executive" | "cases" | "detections" | "endpoints" | "signins" | "identity" | "sources";
 
 /** What a figure or a bar means. Renderers map tones to colors; text never depends on color alone. */
 export type Tone = "bad" | "warn" | "good" | "neutral" | "accent" | "critical" | "high" | "medium" | "low" | "info" | "mdr" | "self";

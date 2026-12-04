@@ -1,9 +1,10 @@
 /**
  * Where a report run reads from. Cached datasets come from the provider the
  * screens use (the live engine or demo). Reads beyond the cache (searches,
- * detections with titles, the directory, cases by title) come from the live
- * source, which sends them through the active credential's guard and rate
- * limiter at interactive priority, or from the demo source, which invents them.
+ * detections with titles, the directory, cases by title, the identity threat
+ * posture) come from the live source, which sends them through the active
+ * credential's guard and rate limiter at interactive priority, or from the
+ * demo source, which invents them.
  */
 
 import type { Provider } from "../services/provider.js";
@@ -13,8 +14,8 @@ import { callPriority } from "../sophos/guard.js";
 import { PRIORITY } from "../sophos/rate-limiter.js";
 import { fetchAlerts } from "../data/fetchers.js";
 import { isPublicIp, lookupIp } from "../services/geoip.js";
-import type { DetectionDetailSet, DirectoryUser, LogSearchResult, UserActivity } from "./data.js";
-import { fetchCasesByTitle, fetchDetectionDetail, fetchDirectoryUsers, fetchLogSearch, fetchUserActivity } from "./live.js";
+import type { DetectionDetailSet, DirectoryUser, IdentityPosture, LogSearchResult, UserActivity } from "./data.js";
+import { fetchCasesByTitle, fetchDetectionDetail, fetchDirectoryUsers, fetchIdentityPosture, fetchLogSearch, fetchUserActivity } from "./live.js";
 import type { LogSearchSpec, MatchKind } from "./queries.js";
 
 type Window = { start: number; end: number };
@@ -29,6 +30,8 @@ export interface ReportSource {
   directory(tenantId: string, text: string): Promise<{ users: DirectoryUser[]; total: number }>;
   /** Cases of any age whose title holds the text; null where the tenant's cases are not on Fusion. */
   casesByTitle(tenantId: string, text: string): Promise<{ cases: CaseRecord[]; more: boolean } | null>;
+  /** Identity providers, risk, identities, open findings and breached credentials (ITDR). */
+  identity(tenantId: string): Promise<IdentityPosture>;
 }
 
 export class LiveReportSource implements ReportSource {
@@ -66,5 +69,9 @@ export class LiveReportSource implements ReportSource {
   async casesByTitle(tenantId: string, text: string): Promise<{ cases: CaseRecord[]; more: boolean } | null> {
     if (this.engine.get("generation", tenantId)?.generation !== "fusion") return null;
     return this.interactive(() => fetchCasesByTitle(this.engine.core, tenantId, text));
+  }
+
+  identity(tenantId: string): Promise<IdentityPosture> {
+    return this.interactive(() => fetchIdentityPosture(this.engine.core, tenantId));
   }
 }

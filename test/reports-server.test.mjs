@@ -45,7 +45,7 @@ test("the Reports screen is offered and its catalogue answers in demo mode", asy
   const status = await (await fetch(`${base}/api/status`)).json();
   assert.ok(status.context.views.includes("reports"));
   const cat = await (await fetch(`${base}/api/reports`)).json();
-  assert.equal(cat.reports.length, 8);
+  assert.equal(cat.reports.length, 9);
   assert.ok(cat.notBuilt.length >= 3);
   assert.equal(cat.multi, true);
   assert.ok(cat.logSearch.schemas.user.length === 19 && cat.logSearch.schemas.ip.length === 17 && cat.logSearch.schemas.host.length === 13);

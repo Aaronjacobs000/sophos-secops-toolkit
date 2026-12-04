@@ -18,6 +18,7 @@ import { LegacyCasesService } from "./services/legacy-cases.js";
 import { PoliciesService } from "./services/policies.js";
 import { SearchService } from "./services/search.js";
 import { AiDefenseService } from "./services/ai-defense.js";
+import { IdentityService } from "./services/identity.js";
 
 export * from "./config.js";
 export * from "./logger.js";
@@ -40,6 +41,7 @@ export * from "./services/cases.js";
 export * from "./services/legacy-cases.js";
 export * from "./services/search.js";
 export * from "./services/ai-defense.js";
+export * from "./services/identity.js";
 export * from "./legacy/cases-v1.js";
 
 export interface SophosCoreOptions {
@@ -67,6 +69,8 @@ export interface SophosCore {
   search: SearchService;
   /** AI Defense Activity and Policy GraphQL reads. (SecOps Toolkit local modification, 08/11/2026.) */
   aiDefense: AiDefenseService;
+  /** Identity, Identity Findings, Identity Posture and Dark Web Intelligence GraphQL reads. (SecOps Toolkit local modification, 05/12/2026.) */
+  identity: IdentityService;
 }
 
 /**
@@ -93,5 +97,6 @@ export function createSophosCore(options: SophosCoreOptions): SophosCore {
     legacyCases,
     search: new SearchService(fusion),
     aiDefense: new AiDefenseService(fusion),
+    identity: new IdentityService(fusion),
   };
 }

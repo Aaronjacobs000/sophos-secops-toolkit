@@ -491,7 +491,7 @@ test("report times print in the run's zone with the month as a word", () => {
 });
 
 test("the catalogue lists every report with its windows and inputs", () => {
-  assert.deepEqual(REPORTS.map((r) => r.id), ["user", "logsearch", "executive", "cases", "detections", "endpoints", "signins", "sources"]);
+  assert.deepEqual(REPORTS.map((r) => r.id), ["user", "logsearch", "executive", "cases", "detections", "endpoints", "signins", "identity", "sources"]);
   assert.equal(reportDefinition("user").scope, "tenant");
   assert.ok(REPORTS.every((r) => !r.windows || r.windows.some((w) => w.key === r.defaultWindow)));
   assert.ok(REPORTS.filter((r) => r.windows).every((r) => r.windows.every((w) => w.hours <= 24 * 31)), "no window beyond the 31 days a search allows");

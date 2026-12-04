@@ -22,6 +22,7 @@ import { buildCases } from "./builders/cases.js";
 import { buildDetections } from "./builders/detections.js";
 import { buildEndpoints } from "./builders/endpoints.js";
 import { buildSignins, buildSources } from "./builders/identity.js";
+import { buildIdentityPosture } from "./builders/identity-posture.js";
 
 const BUILDERS: Record<ReportId, (ctx: BuildContext) => Promise<BuiltReport>> = {
   user: buildUser,
@@ -31,6 +32,7 @@ const BUILDERS: Record<ReportId, (ctx: BuildContext) => Promise<BuiltReport>> = 
   detections: buildDetections,
   endpoints: buildEndpoints,
   signins: buildSignins,
+  identity: buildIdentityPosture,
   sources: buildSources,
 };
 

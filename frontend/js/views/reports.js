@@ -135,7 +135,7 @@ function renderForm() {
     });
     rows.push(fieldRow("Time range", seg, wins.some((w) => !w.allowed) ? "Longer windows read Sophos again, so they run on one tenant." : null));
   } else {
-    rows.push(fieldRow("Time range", h("div", { class: "rp-static", text: "Current state, plus the 30-day trend the toolkit keeps" })));
+    rows.push(fieldRow("Time range", h("div", { class: "rp-static", text: def.windowNote ?? "Current state, plus the 30-day trend the toolkit keeps" })));
   }
 
   if (def.inputs.includes("user")) {

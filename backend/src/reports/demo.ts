@@ -1,15 +1,15 @@
 /**
  * Report reads in demo mode: fictional sign-ins, searches, detections,
- * directory users and cases, made up from a seed and the demo tenants, so
- * every report runs with no credential and no Sophos call. Every person and
+ * directory users, cases and identity posture, made up from a seed and the
+ * demo tenants, so every report runs with no credential and no Sophos call. Every person and
  * name is invented, every domain ends in .example and every address comes from
  * the documentation ranges (RFC 5737) or private space.
  */
 
-import type { AlertSet, CaseRecord, EndpointRecord, GeoPoint, SearchMeta } from "../data/types.js";
+import type { AlertSet, CaseRecord, EndpointRecord, GeoPoint, SearchMeta, Severity } from "../data/types.js";
 import type { Provider } from "../services/provider.js";
 import { rng } from "../demo/demo-provider.js";
-import { tacticLabel, type DetectionDetail, type DetectionDetailSet, type DirectoryUser, type LogRow, type LogSearchResult, type UserActivity, type UserCloudRow, type UserRecentRow, type UserSigninRow, type UserTimelineRow } from "./data.js";
+import { tacticLabel, type BreachRow, type DetectionDetail, type DetectionDetailSet, type DirectoryUser, type IdentityFindingRow, type IdentityPosture, type IdentityRow, type LogRow, type LogSearchResult, type UserActivity, type UserCloudRow, type UserRecentRow, type UserSigninRow, type UserTimelineRow } from "./data.js";
 import { bucketFor, groupSchemas, type LogSearchSpec, type MatchKind } from "./queries.js";
 import type { ReportSource } from "./source.js";
 
@@ -46,6 +46,29 @@ const DEMO_MITRE: Record<string, [string, string[]]> = {
   "T1110.003": ["Password Spraying", ["Credential Access"]],
   "T1564.008": ["Email Hiding Rules", ["Defense Evasion"]],
 };
+
+/** Demo identity findings: invented posture checks, not Sophos's own check titles. [severity, title, category, applies to, subject type, subject] */
+const DEMO_FINDINGS: Array<[Severity, string, string, string, string, string]> = [
+  ["critical", "Admin account without MFA", "CONFIGURATION", "ENTRA", "USER", "@breakglass"],
+  ["high", "Credential found in a third-party breach", "CREDENTIAL_LEAK", "TAEGIS", "USER", "@m.nguyen"],
+  ["high", "Credential found in a third-party breach", "CREDENTIAL_LEAK", "TAEGIS", "USER", "@r.okafor"],
+  ["high", "Legacy authentication not blocked by Conditional Access", "ENTRA_CA_GAPS", "ENTRA", "TENANT", "Conditional Access"],
+  ["high", "App can read every mailbox", "PRIVILEGE_ESCALATION", "ENTRA", "APP", "Payroll Sync"],
+  ["medium", "Service account password never expires", "CONFIGURATION", "ONPREM_AD", "USER", "svc_backup"],
+  ["medium", "Kerberos pre-authentication turned off", "CONFIGURATION", "ONPREM_AD", "USER", "svc_scanner"],
+  ["medium", "Users can register apps", "CONFIGURATION", "ENTRA", "TENANT", "Tenant settings"],
+  ["medium", "Guests can invite other guests", "CONFIGURATION", "ENTRA", "TENANT", "Tenant settings"],
+  ["medium", "Admin without phishing-resistant MFA", "CONFIGURATION", "ENTRA", "USER", "@j.patel"],
+  ["low", "Dormant account still enabled", "DORMANT_RESOURCE", "ONPREM_AD", "USER", "d.former"],
+  ["low", "Guest not signed in for 90 days", "DORMANT_RESOURCE", "ENTRA", "USER", "@guest"],
+  ["low", "App secret expires within 30 days", "CONFIGURATION", "ENTRA", "APP", "Expense Portal"],
+  ["info", "Self-service password reset not enabled for all users", "CONFIGURATION", "ENTRA", "TENANT", "Tenant settings"],
+  ["info", "Security defaults turned off", "CONFIGURATION", "ENTRA", "TENANT", "Tenant settings"],
+  ["info", "Group with no owner", "CONFIGURATION", "ENTRA", "GROUP", "Finance Shared"],
+  ["info", "Account lockout threshold above 10", "CONFIGURATION", "ONPREM_AD", "DOMAIN", "@domain"],
+];
+
+const BAND_FOR = (score: number): Severity => (score >= 0.8 ? "critical" : score >= 0.6 ? "high" : score >= 0.4 ? "medium" : score >= 0.2 ? "low" : "info");
 
 function mitre(techniques: string[]): Pick<DetectionDetail, "techniqueNames" | "tactics"> {
   const techniqueNames: Record<string, string> = {};
@@ -301,6 +324,131 @@ export class DemoReportSource implements ReportSource {
     const q = text.toLowerCase();
     const cases = [...set.open, ...set.recentClosed].filter((c) => c.title.toLowerCase().includes(q));
     return { cases, more: false };
+  }
+
+  /**
+   * A demo tenant's identity posture: Microsoft Entra ID and on-premises AD, the demo people in both, a few
+   * admin and service accounts, invented findings and two breached credentials. Every fifth partner tenant has
+   * no ITDR, so the empty state shows too.
+   */
+  async identity(tenantId: string): Promise<IdentityPosture> {
+    const index = this.provider.tenants.findIndex((t) => t.id === tenantId);
+    const none: IdentityPosture = { providers: [], lastPostureRun: null, findingCounts: { open: 0, resolved: 0, dismissed: 0 }, openBySeverity: { critical: 0, high: 0, medium: 0, low: 0, info: 0 }, openByCategory: [], openByProviderType: [], risk: null, riskTrend: [], identities: [], identitiesTotal: 0, findings: [], findingsTotal: 0, breaches: [], breachesTotal: 0, warnings: [] };
+    if (index < 0 || index % 5 === 4) return none;
+    const r = rng(hash(`${tenantId}:identity`));
+    const now = Date.now();
+    const today = Math.floor(now / DAY) * DAY;
+    const domain = domainOf(this.provider, tenantId);
+    const org = (this.provider.tenant(tenantId)?.name ?? "Demo").split(/\s+/)[0]!;
+    const entra = { id: `d3m0-entra-${index}`, name: `${org} Entra ID`, type: "ENTRA" };
+    const ad = { id: `d3m0-ad-${index}`, name: domain.toUpperCase(), type: "ONPREM_AD" };
+    const identities: IdentityRow[] = [];
+    const add = (p: typeof entra, handle: string, name: string, extra: Partial<IdentityRow> = {}) => {
+      const cloud = p.type === "ENTRA";
+      const risk = extra.risk ?? Math.round((0.02 + r() * 0.16) * 1000) / 1000;
+      identities.push({
+        providerId: p.id,
+        externalId: `${p.id}:${handle}`,
+        provider: p.name,
+        providerType: p.type,
+        name,
+        account: cloud ? `${handle}@${domain}` : `${ad.name.split(".")[0]}\\${handle}`,
+        status: "ACTIVE",
+        admin: false,
+        guest: false,
+        mfa: cloud && r() < 0.85,
+        passwordless: false,
+        mfaMethod: null,
+        compromised: false,
+        vip: false,
+        agent: false,
+        band: BAND_FOR(risk),
+        lastActiveAt: now - Math.round(r() * 3 * DAY),
+        lastPasswordChangeAt: now - Math.round((20 + r() * 300) * DAY),
+        ...extra,
+        risk,
+      });
+      const row = identities[identities.length - 1]!;
+      if (row.mfa && !row.mfaMethod) row.mfaMethod = r() < 0.8 ? "MicrosoftAuthenticatorPush" : "SoftwareOTP";
+      if (!cloud) row.mfa = false;
+      row.band = BAND_FOR(row.risk ?? 0);
+    };
+    const special: Record<string, Partial<IdentityRow>> = {
+      "j.patel": { risk: 0.27, admin: true, mfa: true, mfaMethod: "SoftwareOTP" },
+      "m.nguyen": { risk: 0.71, compromised: true, vip: true, mfa: true, mfaMethod: "MicrosoftAuthenticatorPush" },
+      "k.walsh": { risk: 0.44, mfa: false, vip: true },
+      "r.okafor": { risk: 0.52, compromised: true, mfa: true, mfaMethod: "MicrosoftAuthenticatorPush" },
+      "t.lam": { risk: 0.12, mfa: false },
+    };
+    for (const person of DEMO_PEOPLE) {
+      add(entra, person.handle, person.name, special[person.handle] ?? {});
+      add(ad, person.handle, person.name, { risk: Math.round((0.01 + r() * 0.1) * 1000) / 1000 });
+    }
+    add(entra, "adm.s.bui", "Son Bui (admin)", { risk: 0.31, admin: true, mfa: true, passwordless: true, mfaMethod: "Fido2" });
+    add(entra, "breakglass", "Emergency access", { risk: 0.66, admin: true, mfa: false, lastActiveAt: now - 41 * DAY });
+    add(entra, "reception", "Reception (shared)", { risk: 0.18, mfa: false });
+    add(entra, "guest", "Alex Rivera (guest)", { risk: 0.09, guest: true, mfa: false, account: "alex.rivera_partner.example#EXT#", lastActiveAt: now - 95 * DAY });
+    add(ad, "svc_backup", "Backup service", { risk: 0.36, lastPasswordChangeAt: now - 900 * DAY });
+    add(ad, "svc_scanner", "Scanner service", { risk: 0.33, lastPasswordChangeAt: now - 610 * DAY });
+    add(ad, "d.former", "Dana Former", { risk: 0.21, status: "DISABLED", lastActiveAt: now - 140 * DAY });
+    const extra = this.provider.tenants.length > 1 ? 6 + Math.floor(r() * 30) : 30;
+    for (let i = 0; i < extra; i++) {
+      const handle = `${org.slice(0, 3).toLowerCase()}.user${String(i + 1).padStart(4, "0")}`;
+      add(entra, handle, `Staff member ${i + 1}`);
+      add(ad, handle, `Staff member ${i + 1}`);
+    }
+
+    const subjectName = (s: string) => (s === "@domain" ? ad.name : s.startsWith("@") ? identities.find((i) => i.externalId.endsWith(`:${s.slice(1)}`))?.name ?? s.slice(1) : s);
+    const findings: IdentityFindingRow[] = DEMO_FINDINGS.map(([severity, title, category, providerType, subjectType, subject], i) => ({
+      id: `d3m0-finding-${index}-${i}`,
+      severity,
+      title,
+      category,
+      providerType,
+      subject: subjectName(subject),
+      subjectType,
+      isNew: i === 1,
+      firstSeen: today - Math.round((i === 1 ? 1 : 6 + r() * 120) * DAY),
+      lastSeen: Math.min(now, today + 5 * HOUR) - (r() < 0.5 ? DAY : 0),
+    }));
+    const openBySeverity: Record<Severity, number> = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
+    const tally = (list: string[]) => {
+      const m = new Map<string, number>();
+      for (const v of list) m.set(v, (m.get(v) ?? 0) + 1);
+      return [...m.entries()].map(([value, count]) => ({ value, count })).sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
+    };
+    for (const f of findings) openBySeverity[f.severity]++;
+    const breaches: BreachRow[] = [
+      { username: `m.nguyen@${domain}`, site: "forum.breach.example", source: "Credential combo list", active: true, plaintext: true, hash: false, breachedAt: today - 9 * DAY, publishedAt: today - 8 * DAY, inactiveAt: null, identity: "Minh Nguyen" },
+      { username: `r.okafor@${domain}`, site: "shop.loyalty.example", source: "Loyalty site breach", active: true, plaintext: false, hash: true, breachedAt: today - 220 * DAY, publishedAt: today - 30 * DAY, inactiveAt: null, identity: "Ruth Okafor" },
+      { username: `k.walsh@${domain}`, site: "events.tickets.example", source: "Ticketing site breach", active: false, plaintext: false, hash: true, breachedAt: today - 700 * DAY, publishedAt: today - 400 * DAY, inactiveAt: today - 300 * DAY, identity: "Kate Walsh" },
+    ];
+    const score = 0.61;
+    const riskTrend = Array.from({ length: 30 }, (_, i) => {
+      const at = today - (29 - i) * DAY;
+      const s = Math.round((i < 21 ? 0.47 + i * 0.002 : score) * 1000) / 1000;
+      return { at, score: s, band: BAND_FOR(s), findings: i < 21 ? findings.length - 2 : findings.length };
+    });
+    return {
+      providers: [
+        { ...entra, status: "ENABLED", health: "HEALTHY", createdAt: today - 280 * DAY, disabledAt: null },
+        { ...ad, status: "ENABLED", health: "HEALTHY", createdAt: today - 150 * DAY, disabledAt: null },
+      ],
+      lastPostureRun: today - 2 * HOUR,
+      findingCounts: { open: findings.length, resolved: 23 + (index % 7), dismissed: 2 },
+      openBySeverity,
+      openByCategory: tally(findings.map((f) => f.category)),
+      openByProviderType: tally(findings.map((f) => f.providerType)),
+      risk: { score, band: BAND_FOR(score), findingCount: findings.length, percentChange: 0, calculatedAt: today + 5 * HOUR - (now - today < 5 * HOUR ? DAY : 0) },
+      riskTrend,
+      identities: identities.sort((a, b) => (b.risk ?? 0) - (a.risk ?? 0)),
+      identitiesTotal: identities.length,
+      findings: findings.sort((a, b) => ["critical", "high", "medium", "low", "info"].indexOf(a.severity) - ["critical", "high", "medium", "low", "info"].indexOf(b.severity)),
+      findingsTotal: findings.length,
+      breaches,
+      breachesTotal: breaches.length,
+      warnings: [],
+    };
   }
 
   async logSearch(tenantId: string, spec: LogSearchSpec, window: { start: number; end: number }): Promise<LogSearchResult> {

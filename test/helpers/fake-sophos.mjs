@@ -97,6 +97,10 @@ export function fakeSophos(options = {}) {
         return json({ data: { [q.startsWith("mutation CreateSearch") ? "createSearch" : "getOrCreateSearch"]: search } });
       }
       if (q.startsWith("query ToolkitAiDefense")) return json(aiDefenseAnswer(q, options.aiDefense ?? "none", body.variables));
+      if (q.startsWith("query ToolkitIdentit")) {
+        const answer = identityAnswer(q, options.identity ?? "none", body.variables);
+        return json(answer, answer.status ?? 200);
+      }
       if (q.startsWith("query SearchResults")) {
         const text = handler.searchText.get(body.variables.urn) ?? "";
         return json({ data: { searchResults: { values: searchRows(text), totals: { total: { value: searchRows(text).length } }, nextCursor: null } } });
@@ -228,6 +232,102 @@ export function aiDefenseAnswer(query, mode = "none", variables = {}) {
   if (mode === "none") return { data: { secureAITenantSettings: null, inventorySummary: ZERO_SUMMARY, ...ZERO_COUNTS } };
   if (mode === "expired") return { data: { secureAITenantSettings: { onboarding: { status: "COMPLETED" }, licenseState: "EXPIRED", licenseType: "TRIAL", licenseExpiryDate: "2026-10-01T23:59:59.999Z", gracePeriodEndsAt: null }, inventorySummary: ZERO_SUMMARY, ...ZERO_COUNTS } };
   return { data: AI_OVERVIEW_ACTIVE };
+}
+
+// Identity answers (ITDR), shaped like the live ones (05/12/2026). Every name and figure is invented.
+// The "active" answers also carry fields the toolkit never selects, holding parts of leaked passwords,
+// as if Sophos sent more than it was asked for: a test proves none of them reaches a report.
+export const LEAKED = { masked: "***q7Zx", findingResult: "***m4Kd", plain: "Tr0ub4dor&3" };
+const EMPTY_FACETS = {
+  allFindings: { statuses: [{ value: "OPEN", count: 0 }, { value: "DISMISSED", count: 0 }, { value: "RESOLVED", count: 0 }] },
+  openFindings: {
+    severityLabel: ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"].map((value) => ({ value, count: 0 })),
+    categories: ["CONFIGURATION", "CREDENTIAL_LEAK", "DORMANT_RESOURCE"].map((value) => ({ value, count: 0 })),
+    providerTypes: [{ value: "ENTRA", count: 0 }, { value: "ONPREM_AD", count: 0 }],
+  },
+};
+const ENTRA = { id: UUID(901), name: "Corp Entra ID", type: "ENTRA" };
+const AD = { id: UUID(902), name: "CORP.EXAMPLE", type: "ONPREM_AD" };
+const PROVIDERS = [
+  { ...ENTRA, status: "ENABLED", createdAt: "2026-03-10T01:02:03.45678Z", disabledAt: null, license: { name: "never selected" } },
+  { ...AD, status: "ENABLED", createdAt: "2026-07-01T04:05:06.123456Z", disabledAt: null },
+];
+const person = (provider, handle, extra = {}) => ({
+  externalId: `${provider.id.slice(-3)}-${handle}`,
+  provider,
+  displayName: handle === "pat" ? "Pat Example" : handle === "admin" ? "Admin Example" : handle === "sam" ? "Sam Example" : handle,
+  status: "ACTIVE",
+  emails: provider.type === "ENTRA" ? [`${handle}@corp.example`] : [],
+  userNames: [provider.type === "ENTRA" ? `${handle}@corp.example` : `CORP\\${handle}`],
+  isAdmin: false,
+  isGuest: false,
+  hasMfa: false,
+  hasPasswordlessMfa: false,
+  primaryMfaMethod: "",
+  isCompromised: false,
+  isVip: false,
+  isAgent: false,
+  riskScore: 0.05,
+  riskScoreSeverity: "INFORMATIONAL",
+  lastActiveAt: "2026-12-04T01:00:00Z",
+  lastPasswordChangeAt: "0001-01-01T00:00:00Z",
+  ...extra,
+});
+export const IDENTITIES = [
+  person(ENTRA, "pat", { hasMfa: true, primaryMfaMethod: "SoftwareOTP", isCompromised: true, riskScore: 0.72, riskScoreSeverity: "HIGH" }),
+  person(ENTRA, "admin", { isAdmin: true, riskScore: 0.65, riskScoreSeverity: "HIGH", maskedPassword: LEAKED.masked }),
+  person(ENTRA, "sam", { riskScore: 0.31, riskScoreSeverity: "LOW" }),
+  person(ENTRA, "bot", { isAgent: true, riskScoreSeverity: "UNKNOWN", riskScore: null }),
+  person(AD, "pat"),
+  person(AD, "sam", { status: "DISABLED" }),
+];
+const FINDINGS = [
+  { id: UUID(911), status: "OPEN", severity: 0.8, severityLabel: "CRITICAL", isNew: true, firstSeen: "2026-12-03T05:00:00.123456Z", lastSeen: "2026-12-04T05:00:00Z", primaryReference: { derivedType: "USER", displayName: "Pat Example" }, check: { title: "Credential found in a third-party breach", category: "CREDENTIAL_LEAK", providerType: "TAEGIS" }, result: JSON.stringify({ match: { username: "pat@corp.example", masked_password: LEAKED.findingResult } }) },
+  { id: UUID(912), status: "OPEN", severity: 0.62, severityLabel: "HIGH", isNew: false, firstSeen: "2026-11-01T05:00:00Z", lastSeen: "2026-12-04T05:00:00Z", primaryReference: { derivedType: "TENANT", displayName: null }, check: { title: "Legacy authentication allowed", category: "ENTRA_CA_GAPS", providerType: "ENTRA" } },
+  { id: UUID(913), status: "OPEN", severity: 0.1, severityLabel: "INFO", isNew: false, firstSeen: "2026-11-01T05:00:00Z", lastSeen: "2026-12-04T05:00:00Z", primaryReference: { derivedType: "DOMAIN", displayName: "CORP.EXAMPLE" }, check: { title: "Lockout threshold above 10", category: "CONFIGURATION", providerType: "ONPREM_AD" } },
+];
+const BREACHES = [
+  { thirdpartyId: "17", username: "pat@corp.example", domain: "forum.breach.example", isActive: true, plaintextPassword: true, hashPassword: false, maskedPassword: LEAKED.masked, password: LEAKED.plain, date: "2026-11-20T00:00:00.000000Z", publishDate: "2026-11-21T00:00:00.000000Z", inactiveAt: null, identity: { externalId: IDENTITIES[0].externalId, displayName: "Pat Example", provider: { id: ENTRA.id } }, source: { title: "Combo list", breachDate: "2026-11-19T00:00:00Z" } },
+  { thirdpartyId: "18", username: "sam@corp.example", domain: "shop.example", isActive: false, plaintextPassword: false, hashPassword: true, maskedPassword: LEAKED.masked, date: null, publishDate: "2025-05-01T00:00:00Z", inactiveAt: "2026-01-02T00:00:00Z", identity: null, source: { title: "Shop breach", breachDate: "2025-04-01T00:00:00Z" } },
+];
+
+/** The body Fusion answers an identity read with. mode: active, none (no ITDR), no-score (a provider, no findings yet), denied. */
+export function identityAnswer(query, mode = "none", variables = {}) {
+  if (mode === "denied") return { errors: [{ message: "permission denied: missing identity read", path: ["identityProviders"], extensions: { code: "FORBIDDEN" } }], data: null };
+  const active = mode === "active";
+  const page = (list) => list.slice(variables.offset ?? 0, (variables.offset ?? 0) + (variables.limit ?? 25));
+  if (query.startsWith("query ToolkitIdentityOverview")) {
+    if (!active && mode !== "no-score") return { data: { identityProviders: [], identityProviderHealthStatuses: [], lastRanReportTime: null, ...EMPTY_FACETS } };
+    return {
+      data: {
+        identityProviders: mode === "no-score" ? [PROVIDERS[0]] : PROVIDERS,
+        identityProviderHealthStatuses: [{ provider: ENTRA.id, health: "HEALTHY" }, { provider: AD.id, health: "UNHEALTHY" }],
+        lastRanReportTime: "2026-12-03T21:10:11.31415Z",
+        allFindings: { statuses: [{ value: "OPEN", count: active ? FINDINGS.length : 0 }, { value: "RESOLVED", count: active ? 4 : 0 }, { value: "DISMISSED", count: active ? 1 : 0 }] },
+        openFindings: active
+          ? { severityLabel: [{ value: "CRITICAL", count: 1 }, { value: "HIGH", count: 1 }, { value: "MEDIUM", count: 0 }, { value: "LOW", count: 0 }, { value: "INFO", count: 1 }], categories: [{ value: "CREDENTIAL_LEAK", count: 1 }, { value: "ENTRA_CA_GAPS", count: 1 }, { value: "CONFIGURATION", count: 1 }, { value: "VIP_EXPOSURE", count: 0 }], providerTypes: [{ value: "TAEGIS", count: 1 }, { value: "ENTRA", count: 1 }, { value: "ONPREM_AD", count: 1 }] }
+          : EMPTY_FACETS.openFindings,
+      },
+    };
+  }
+  if (query.startsWith("query ToolkitIdentityRisk")) {
+    if (!active) return { errors: [{ message: "the requested element is null which the schema does not allow", path: ["findingOverallRisk", "calculatedAt"] }], data: null };
+    const day = (n) => new Date(Date.UTC(2026, 10, 5 + n)).toISOString().replace(".000Z", ".000000Z");
+    return { data: { findingOverallRisk: { risk: 0.5712, label: "HIGH", findingCount: 3, percentChange: -0.02, calculatedAt: "2026-12-03T05:02:03.40567Z" }, findingOverallRiskOverTime: { entries: Array.from({ length: 30 }, (_, n) => ({ intervalStart: day(n), intervalEnd: day(n + 1), risk: n < 20 ? 0.41 : 0.5712, label: n < 20 ? "MEDIUM" : "HIGH", findingCount: n < 20 ? 2 : 3 })) } } };
+  }
+  if (query.startsWith("query ToolkitIdentities")) {
+    const list = active ? IDENTITIES : mode === "no-score" ? IDENTITIES.filter((i) => i.provider.type === "ENTRA") : [];
+    return { data: { identities: { total: list.length, identities: page(list) } } };
+  }
+  if (query.startsWith("query ToolkitIdentityFindings")) {
+    const list = active ? FINDINGS : [];
+    return { data: { findings: { total: list.length, findings: page(list) } } };
+  }
+  if (query.startsWith("query ToolkitIdentityBreaches")) {
+    const list = active ? BREACHES : [];
+    return { data: { breaches: { total: list.length, breaches: page(list) } } };
+  }
+  return { errors: [{ message: "unknown identity query in fake" }], status: 400 };
 }
 
 export { UUID };

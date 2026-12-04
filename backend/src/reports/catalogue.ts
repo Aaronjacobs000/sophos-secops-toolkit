@@ -31,6 +31,8 @@ export interface ReportDefinition {
   apis: string;
   /** What it answers, for the catalogue card. */
   shows: string[];
+  /** What the run covers, for a report with no windows. */
+  windowNote?: string;
 }
 
 const W = {
@@ -134,6 +136,20 @@ export const REPORTS: ReportDefinition[] = [
     shows: ["Sign-ins, failures and reasons", "Without MFA by app, OS and user", "Places"],
   },
   {
+    id: "identity",
+    title: "Identity threat posture",
+    summary: "How exposed your identities are: the identity risk score and its trend, open findings by severity, accounts without MFA, admins, the riskiest identities, and credentials found in breaches.",
+    audience: "Identity and security owners",
+    scope: "tenant",
+    fusion: "no",
+    windows: null,
+    defaultWindow: null,
+    inputs: [],
+    apis: "Identity, Identity Findings, Identity Posture and Dark Web Intelligence GraphQL (ITDR): 5 calls on a small tenant, 1 on a tenant without ITDR",
+    shows: ["Identity risk score and its 30-day trend", "Open findings by severity and category", "Active accounts without MFA, and admins", "Riskiest identities", "Breached credentials, with no part of any password"],
+    windowNote: "Current state, plus Sophos's 30-day risk trend",
+  },
+  {
     id: "sources",
     title: "Data source health",
     summary: "Which data sources sent events, how many, when each last spoke, and how much arrived unparsed.",
@@ -156,7 +172,6 @@ export function reportDefinition(id: string): ReportDefinition | null {
 export const NOT_BUILT: Array<{ title: string; reason: string }> = [
   { title: "Vulnerability and exposure", reason: "No Sophos API returns vulnerability findings (Managed Risk has no API)." },
   { title: "Firewall traffic and web activity", reason: "Firewall Reporting (CFR) has its own reports and no API; Sophos Fusion holds only the firewall events sent to it." },
-  { title: "Identity threat posture (ITDR)", reason: "No ITDR API on the Sophos developer portal." },
   { title: "Email and licence usage summaries", reason: "Sophos Fusion already offers these as scheduled reports (Logs & Reports)." },
   { title: "Admin audit trail", reason: "Possible through the audit events API; planned for a later release." },
   { title: "Asset (device) investigation", reason: "Possible with the same searches as the user report; planned for a later release. The log search export covers a device today." },
