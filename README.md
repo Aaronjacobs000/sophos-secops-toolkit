@@ -174,7 +174,7 @@ Every request passes a guard ([`backend/src/sophos/guard.ts`](backend/src/sophos
 
 Everything else is refused, including every other GraphQL mutation, AI Defense's settings mutation and policy writes, the identity writes (finding status and VIP records), and any host that is not a Sophos API host. The only other host the toolkit can reach is `download.db-ip.com`, and only when you press the GeoIP download in Setup. A redirect from a Sophos host is refused, so the client secret and the token never go to an address the guard has not checked. The vendored API client still contains write methods (device isolation, scans, case updates); the toolkit never calls them, and the guard would refuse them if it did. Tests check the guard.
 
-Sophos enforces 100 calls a minute per credential and recommends no more than 1,000 an hour. The toolkit stays under 80 a minute and 900 an hour per credential, serves what is on screen first, and pauses the credential when Sophos answers 429. The budget meter in the header shows the last minute.
+Sophos enforces 100 calls a minute per credential and recommends no more than 1,000 an hour. The toolkit stays under 80 a minute and 900 an hour per credential, serves what is on screen first, and pauses the credential for up to a minute when Sophos answers 429. Search has its own limits ([Search limits and fair use](https://developer.sophos.com/search-graphql-limits/)), so a 429 on a search pauses only that tenant's searches (every tenant's, for reading results, which Sophos limits per credential) for as long as Sophos asks, up to 12 hours, while cases, detections and the other tenants keep refreshing. The budget meter in the header shows the last minute.
 
 | Dataset | One tenant | Partner (per tenant) |
 | --- | --- | --- |
@@ -182,10 +182,11 @@ Sophos enforces 100 calls a minute per credential and recommends no more than 1,
 | Endpoints | 30 min | 2 h (30 min on screen) |
 | Health check | 6 h | 6 h |
 | Tenant list, licenses, API generation, egress IPs, S/MIME certificates | Daily | Daily |
-| Sign-ins, MFA, data sources (Search GraphQL) | 15 min while on screen, else daily | 15 min for a tenant picked on screen, else daily |
+| Sign-ins, MFA (Search GraphQL) | 15 min while on screen, else daily | 15 min for a tenant picked on screen, else daily |
+| Data sources (Search GraphQL) | Hourly while on screen, else daily | Hourly for a tenant picked on screen, else daily |
 | AI Defense | 15 min (hourly without AI Defense) | Hourly, 15 min for the 8 worst tenants and any on screen; daily for a tenant without AI Defense (hourly on screen) |
 
-AI Defense costs one call for a tenant without it, three for a tenant with it, and four when anything was blocked or warned. A search costs at least three calls (start, a poll every 5 seconds, read), so the Search screens refresh quickly only for a tenant on screen, and no more than two searches run at once. Search windows end on a quarter hour and use `GetOrCreateSearch`, so a repeat within the same quarter hour reuses the search.
+AI Defense costs one call for a tenant without it, three for a tenant with it, and four when anything was blocked or warned. A search costs at least three calls (start, a poll every 5 seconds, read), so the Search screens refresh quickly only for a tenant on screen, and no more than two searches run at once. Search windows end on a quarter hour and use `GetOrCreateSearch`, so a repeat within the same quarter hour reuses the search. A search over several event types uses several of the tenant's 100 concurrent query shares, and the data sources search spans 26. It covers only the 7 UTC days the Sources screen charts, and each refresh searches today again (yesterday too in the first two hours of a UTC day), keeps the earlier days from the last read, and searches the whole window again once a day. On screen all day, that is 24 searches a day over about 20 hours of data each, where it was 96 over 168 hours.
 
 One install reads up to 150 tenants (`SECOPS_MAX_TENANTS`). On a 147-tenant partner the MSP wall tiles filled in about 12 minutes and every dataset in about 25 (roughly 820 calls). After that the steady state stays well under the hourly budget, and the budget carries over a restart.
 
