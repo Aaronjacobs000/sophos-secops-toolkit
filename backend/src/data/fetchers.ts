@@ -17,7 +17,7 @@ import {
 } from "../vendor/sophos-core/index.js";
 import { SophosApiRequestError, isTenantNotOnFusion } from "../vendor/sophos-core/index.js";
 import { mapAlert, mapCase, mapDetection, mapEndpoint, mapGeneration, mapHealth, mapLicence, mapSmimeCa, mapSmimeUsers } from "../mappers/api.js";
-import { mfaSet, mfaSources, mfaUsersQl, mfaQl, parseMfaRows, searchMeta, signinSet, signinsQl, sourceSet, sourcesQl } from "../mappers/search.js";
+import { mfaSet, mfaSources, mfaUsersQl, mfaQl, parseMfaRows, searchMeta, signinSet, signinsQl, sourceDayRows, sourceSet, sourcesPlan, sourcesQl } from "../mappers/search.js";
 import type { SearchRun, SearchRunOptions } from "../vendor/sophos-core/index.js";
 import { aiFlowSlots, applyAiDefenseFlow, hasAiData, mapAiDefenseDetail, mapAiDefenseOverview, mapAiDefensePolicies, unavailableAiDefense } from "../mappers/ai-defense.js";
 import type {
@@ -360,10 +360,19 @@ export async function fetchMfa(core: SophosCore, tenantId: string, window: Windo
   return mfaSet({ values: runs[0]!.rows, userValues: userRows, usersTruncated, window, meta: searchMeta(runs, now) });
 }
 
-/** N3: event count and newest event per data source, schema and day across the event schemas. */
+/**
+ * N3: event count and newest event per data source, schema and day across the
+ * event schemas. A search over several schemas uses several of the tenant's
+ * 100 concurrent query shares, and this one spans 26 and scans them all, so
+ * it reads only the newest days again (see sourcesPlan) and keeps the rest
+ * from the last read.
+ */
 export async function fetchSources(core: SophosCore, tenantId: string, window: Window, previous: SourceSet | null, now = Date.now(), options: SearchRunOptions = SEARCH_RUN): Promise<SourceSet> {
-  const run = await core.search.run(tenantId, sourcesQl(window), options);
-  return sourceSet({ values: run.rows, window, now, previous, meta: searchMeta([run], now) });
+  const plan = sourcesPlan(window, previous, now);
+  const run = await core.search.run(tenantId, sourcesQl(plan.query), options);
+  const dayRows = [...plan.kept, ...sourceDayRows(run.rows, plan.query.start)];
+  const set = sourceSet({ values: dayRows, window, now, previous, meta: searchMeta([run], now) });
+  return { ...set, dayRows, fullReadAt: plan.full ? now : previous!.fullReadAt! };
 }
 
 // ---------------------------------------------------------------- S/MIME (Email API, GETs only)

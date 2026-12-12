@@ -163,6 +163,27 @@ test("a Fusion tenant gets the Search views and S/MIME; every search is reused b
   cache.close();
 });
 
+test("a data sources refresh keeps the days it already read and searches only from midnight", async () => {
+  const { engine, fake, cache } = await engineFor("tenant", { xdrOwnership: "securityOperations" });
+  const t = engine.tenants[0].id;
+  const spec = (name) => DATASET_SPECS.find((x) => x.name === name);
+  await engine.run(spec("generation"), t);
+  const sourceSearches = () => fake.requests.filter((r) => /^mutation GetOrCreateSearch/.test(r.body?.query ?? "") && r.body.variables.input.text.includes("by sensor_type, 1d"));
+  await engine.run(spec("sources"), t);
+  const first = engine.get("sources", t);
+  assert.equal(first.days.length, 7);
+  assert.ok(first.fullReadAt > 0 && first.dayRows.length > 0);
+  await engine.run(spec("sources"), t);
+  const [a, b] = sourceSearches().map((r) => /earliest='([^']+)'/.exec(r.body.variables.input.text)[1]);
+  assert.equal(a, `${first.days[0]}T00:00:00Z`, "the first read covers the 7 days on the chart");
+  const settle = new Date(Date.now() - 2 * 3_600_000).toISOString().slice(0, 10);
+  assert.equal(b, `${settle}T00:00:00Z`, "the next one only today (and yesterday in the first two hours of a UTC day)");
+  assert.equal(engine.get("sources", t).fullReadAt, first.fullReadAt, "the whole read is not renewed by a partial one");
+  assert.equal(engine.get("sources", t).sources[0].sensorType, "ENDPOINT_SOPHOS");
+  engine.stop();
+  cache.close();
+});
+
 test("Search jobs skip Classic tenants and refresh daily unless a screen shows the tenant", async () => {
   const { engine, cache } = await engineFor("partner");
   const [a, b] = engine.tenants;
@@ -181,6 +202,8 @@ test("Search jobs skip Classic tenants and refresh daily unless a screen shows t
   engine.focus(["signins", "mfa"], [a.id]);
   assert.equal(engine.intervalFor(spec("signins"), a.id), 15 * 60_000, "on screen: every 15 minutes");
   assert.equal(engine.intervalFor(spec("sources"), a.id), DAY, "only the datasets on screen");
+  engine.focus(["sources"], [a.id]);
+  assert.equal(engine.intervalFor(spec("sources"), a.id), 60 * 60_000, "data sources on screen: hourly, each read only the newest days");
   const due = engine.dueJobs().filter((j) => j.spec.search);
   assert.ok(due.every((j) => j.tenantId === a.id), "nothing is searched on the Classic tenant");
   engine.stop();

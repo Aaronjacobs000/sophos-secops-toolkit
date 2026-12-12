@@ -11,6 +11,10 @@ import {
   mfaSet,
   mfaSources,
   sourceSet,
+  sourcesWindow,
+  sourcesPlan,
+  sourceDayRows,
+  SOURCES_FULL_READ_MS,
   searchMeta,
   osName,
   failureName,
@@ -18,7 +22,7 @@ import {
 } from "../backend/dist/mappers/search.js";
 import { signinView, sourcesView, smimeStatus, tenantTile, sensorLabel } from "../backend/dist/mappers/views.js";
 import { mapSmimeCa, mapSmimeUsers } from "../backend/dist/mappers/api.js";
-import { fetchSmime, fetchMfa } from "../backend/dist/data/fetchers.js";
+import { fetchSmime, fetchMfa, fetchSources } from "../backend/dist/data/fetchers.js";
 import { SophosApiRequestError } from "../backend/dist/vendor/sophos-core/index.js";
 
 const NOW = Date.parse("2026-10-29T03:07:41Z");
@@ -256,6 +260,135 @@ test("N3: volume per day, last event, unparsed share and states per source", () 
   assert.equal(v.days.length, 7, "the partial first day is left off the chart");
   assert.equal(v.days.at(-1), "2026-10-29");
   assert.equal(v.rows.find((r) => r.sensorType === "ENDPOINT_SOPHOS").daily.length, 7);
+});
+
+// ------------------------------------------------------------------ N3: reading only the newest days
+
+const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
+const usec = (ms) => ms * 1000;
+
+/**
+ * A fake Search for N3 over a fixed set of events: each search answers with
+ * the aggregate rows (per source, schema and UTC day) for the events inside
+ * its own earliest and latest. Records the span of every search it ran.
+ */
+function sourcesSophos(events) {
+  const spans = [];
+  const core = {
+    search: {
+      run: async (_t, ql) => {
+        const [, from, to] = /earliest='([^']+)' latest='([^']+)'/.exec(ql);
+        const start = Date.parse(from);
+        const end = Date.parse(to);
+        spans.push({ start, end });
+        const groups = new Map();
+        for (const e of events) {
+          if (e.at < start || e.at > end) continue;
+          const key = `${e.sensor}|${e.schema}|${dayOf(e.at)}`;
+          const g = groups.get(key) ?? { sensor_type: e.sensor, schema_type: e.schema, event_time_usec_1d: `${dayOf(e.at)} 00:00:00`, row_count: 0, max_event_time_usec: 0 };
+          g.row_count += e.n;
+          g.max_event_time_usec = Math.max(g.max_event_time_usec, usec(e.at));
+          groups.set(key, g);
+        }
+        return { rows: [...groups.values()], truncated: false, outcome: "ALL", failedPartitions: [], reused: false, calls: 3 };
+      },
+    },
+  };
+  return { core, spans };
+}
+
+/** Events every 3 hours for 10 days before `until`: an endpoint, a firewall, and a parser-less feed that stops 3 days before. */
+function feed(until) {
+  const events = [];
+  for (let t = until - 10 * D; t <= until; t += 3 * H) {
+    events.push({ at: t, sensor: "ENDPOINT_SOPHOS", schema: "process", n: 10 });
+    events.push({ at: t + 60_000, sensor: "SOPHOS_SFOS", schema: "netflow", n: 7 });
+    if (t < until - 3 * D) events.push({ at: t + 120_000, sensor: "CLOUDFLARE_HTTP", schema: "generic", n: 2 });
+  }
+  return events;
+}
+
+/** The parts of a SourceSet the screen and reports show. */
+const shown = (set) => ({ days: set.days, events7d: set.events7d, unparsed7d: set.unparsed7d, sources: set.sources.map((x) => ({ ...x })) });
+
+test("N3's window is the 7 UTC days the chart shows, today last, ending on a quarter hour", () => {
+  const w = sourcesWindow(NOW);
+  assert.equal(w.end, Date.parse("2026-10-29T03:00:00Z"));
+  assert.equal(w.start, Date.parse("2026-10-23T00:00:00Z"), "a UTC midnight, so whole days can be kept");
+  assert.deepEqual(sourcesWindow(NOW + 5 * 60_000), w, "a repeat in the same quarter hour asks the same question");
+  const s = sourceSet({ values: [], window: w, now: NOW, previous: null, meta: META });
+  assert.deepEqual(s.days, ["2026-10-23", "2026-10-24", "2026-10-25", "2026-10-26", "2026-10-27", "2026-10-28", "2026-10-29"]);
+  assert.equal(sourcesView([{ set: s }], NOW).days.length, 7, "every day of the window is on the chart");
+});
+
+test("N3 reads the whole window first, then only today, and the screen matches a whole read", async () => {
+  const until = NOW + 3 * D;
+  const { core, spans } = sourcesSophos(feed(until));
+  let set = null;
+  // On screen for a day and a half, refreshed hourly.
+  for (let now = NOW; now <= NOW + 36 * H; now += H) {
+    set = await fetchSources(core, "t1", sourcesWindow(now), set, now);
+    const whole = await fetchSources(sourcesSophos(feed(until)).core, "t1", sourcesWindow(now), null, now);
+    assert.deepEqual(shown(set), shown(whole), `at ${new Date(now).toISOString()} the screen is what a whole read shows`);
+  }
+  const first = spans[0];
+  assert.deepEqual(first, sourcesWindow(NOW), "the first read covers the window");
+  const second = spans[1];
+  assert.equal(second.start, Date.parse("2026-10-29T00:00:00Z"), "an hour later, only today");
+  assert.equal(second.end, Date.parse("2026-10-29T04:00:00Z"));
+  // Early the next UTC day yesterday is read again too, until a read ended two hours past midnight.
+  const startOf = (end) => spans.find((x) => x.end === Date.parse(end)).start;
+  assert.equal(startOf("2026-10-30T01:00:00Z"), Date.parse("2026-10-29T00:00:00Z"));
+  assert.equal(startOf("2026-10-30T02:00:00Z"), Date.parse("2026-10-29T00:00:00Z"), "the 01:00 read was only an hour past midnight");
+  assert.equal(startOf("2026-10-30T04:00:00Z"), Date.parse("2026-10-30T00:00:00Z"), "then today only again");
+  // A whole read again once the last one is a day old.
+  const wholeReads = spans.filter((x) => x.end - x.start > 3 * D);
+  assert.equal(wholeReads.length, 2, "the first read, and one a day later");
+  assert.equal(wholeReads[1].end - wholeReads[0].end, SOURCES_FULL_READ_MS);
+  for (const x of spans) {
+    assert.ok(x.end - x.start <= 7 * D, "never more than the window");
+    assert.ok(x.start >= sourcesWindow(x.end).start, "never a day the screen does not show");
+  }
+  // Searched hours: a quarter-hourly 7×24 h search was 168 h a run.
+  const hours = spans.slice(1).reduce((a, x) => a + (x.end - x.start) / H, 0);
+  assert.ok(hours / (spans.length - 1) < 30, `about ${Math.round(hours / (spans.length - 1))} h a refresh after the first`);
+});
+
+test("N3 reads the whole window when there is nothing sound to build on", () => {
+  const w = sourcesWindow(NOW);
+  const fresh = { windowStart: sourcesWindow(NOW - H).start, windowEnd: sourcesWindow(NOW - H).end, days: [], sources: [], events7d: 0, unparsed7d: 0, search: META, dayRows: [], fullReadAt: NOW - H };
+  assert.equal(sourcesPlan(w, fresh, NOW).full, false, "an hour-old whole read is built on");
+  assert.equal(sourcesPlan(w, null, NOW).full, true, "no earlier read");
+  assert.equal(sourcesPlan(w, { ...fresh, dayRows: undefined, fullReadAt: undefined }, NOW).full, true, "a read cached before this change");
+  assert.equal(sourcesPlan(w, { ...fresh, fullReadAt: NOW - SOURCES_FULL_READ_MS }, NOW).full, true, "a whole read a day old");
+  assert.equal(sourcesPlan(w, { ...fresh, search: { ...META, outcome: "PARTIAL" } }, NOW).full, true, "a partial read");
+  assert.equal(sourcesPlan(w, { ...fresh, search: { ...META, truncated: true } }, NOW).full, true, "a truncated read");
+  assert.equal(sourcesPlan(w, { ...fresh, windowStart: Date.parse("2026-10-22T03:00:00Z") + D }, NOW).full, true, "an unaligned old window");
+  assert.equal(sourcesPlan(w, { ...fresh, windowEnd: w.end + H }, NOW).full, true, "a read from later than now (the clock went back)");
+});
+
+test("N3 keeps only the window's days from the last read, and never counts a day twice", async () => {
+  // Last read 23:00 UTC yesterday; now 03:07: it reads from yesterday's midnight and drops the day that left the window.
+  const prevNow = Date.parse("2026-10-28T23:05:00Z");
+  const events = feed(NOW);
+  const { core } = sourcesSophos(events);
+  const previous = await fetchSources(core, "t1", sourcesWindow(prevNow), null, prevNow);
+  assert.equal(previous.days[0], "2026-10-22");
+  const plan = sourcesPlan(sourcesWindow(NOW), previous, NOW);
+  assert.equal(plan.query.start, Date.parse("2026-10-28T00:00:00Z"), "from the last read's settle point, not just today");
+  assert.deepEqual([...new Set(plan.kept.map((r) => r.event_time_usec_1d.slice(0, 10)))].sort(), ["2026-10-23", "2026-10-24", "2026-10-25", "2026-10-26", "2026-10-27"]);
+  // A search that also answers for a kept day (an event filed late) does not add to it.
+  const late = { core: { search: { run: async (t, ql, o) => { const r = await core.search.run(t, ql, o); return { ...r, rows: [...r.rows, { sensor_type: "ENDPOINT_SOPHOS", schema_type: "process", event_time_usec_1d: "2026-10-24 00:00:00", row_count: 999, max_event_time_usec: usec(NOW) }] }; } } } };
+  const next = await fetchSources(late.core, "t1", sourcesWindow(NOW), previous, NOW);
+  const whole = await fetchSources(sourcesSophos(events).core, "t1", sourcesWindow(NOW), null, NOW);
+  assert.deepEqual(shown(next), shown(whole));
+  assert.equal(sourceDayRows([{ sensor_type: "X", row_count: 1 }], 0).length, 0, "a row without a day can't be kept by day");
+  assert.deepEqual(Object.keys(sourceDayRows([{ sensor_type: "X", schema_type: "auth", event_time_usec_1d: "2026-10-29 00:00:00", row_count: 1, max_event_time_usec: 5, extra: "dropped" }], 0)[0]), ["sensor_type", "schema_type", "event_time_usec_1d", "row_count", "max_event_time_usec"]);
+});
+
+test("the kept rows never reach a browser", () => {
+  const set = { windowStart: 0, windowEnd: 0, days: ["2026-10-29"], sources: [], events7d: 0, unparsed7d: 0, search: META, dayRows: [{ sensor_type: "SECRET_FEED" }], fullReadAt: NOW };
+  assert.doesNotMatch(JSON.stringify(sourcesView([{ set }], NOW)), /SECRET_FEED|dayRows|fullReadAt/);
 });
 
 // ------------------------------------------------------------------ S/MIME

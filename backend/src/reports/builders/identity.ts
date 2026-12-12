@@ -112,7 +112,7 @@ export async function buildSources(ctx: BuildContext): Promise<BuiltReport> {
         kpi("Unparsed", formatNumber(m.unparsed7d), m.events7d ? `${((m.unparsed7d / m.events7d) * 100).toFixed(1)}% of ${formatNumber(m.events7d)} events` : undefined),
       ],
     },
-    { kind: "series", title: "Events per day, all sources (UTC days)", unit: "events", series: [{ key: "events", label: "Events", tone: "accent" }], buckets: m.days.map((d, i) => ({ label: i === m.days.length - 1 ? `${dayLabel(d)} (so far)` : dayLabel(d), values: [m.daily[i] ?? 0] })), note: "A 7-day window starts part way through a UTC day; that first partial day is left out of the chart, so its total is a little under the 7-day figure." },
+    { kind: "series", title: "Events per day, all sources (UTC days)", unit: "events", series: [{ key: "events", label: "Events", tone: "accent" }], buckets: m.days.map((d, i) => ({ label: i === m.days.length - 1 ? `${dayLabel(d)} (so far)` : dayLabel(d), values: [m.daily[i] ?? 0] })), note: "The 7 days are these UTC days, today so far included, so the bars add up to the 7-day figure." },
     table("sources", "Data sources", [
       { key: "label", label: "Source", width: 2.4 },
       ...(ctx.scope.all ? [{ key: "tenant", label: "Tenant", width: 1.8 }] : []),

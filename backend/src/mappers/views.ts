@@ -1157,9 +1157,10 @@ export interface SourcesView {
 
 /**
  * N3 for one tenant or every tenant. State is worked out again from the last
- * event, so a day-old read doesn't say live. A 7-day window touches 8 UTC
- * days; the first is partial and older, so the per-day series start at the
- * second (the last, today, is partial too and the screen labels it so).
+ * event, so a day-old read doesn't say live. The window is the 7 UTC days the
+ * chart shows, today so far last (the screen labels it so). A set read before
+ * the window started at midnight spans 8 days, the first partial, so its
+ * per-day series start at the second.
  */
 export function sourcesView(inputs: SourceInput[], now: number, maxRows = 200): SourcesView {
   const rows: SourceRow[] = [];

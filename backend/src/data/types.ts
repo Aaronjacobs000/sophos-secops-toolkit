@@ -239,7 +239,7 @@ export interface SourceRecord {
   state: SourceState;
 }
 
-/** N3: event volume and last event per data source (sensor type), last 7 days. */
+/** N3: event volume and last event per data source (sensor type), over the 7 UTC days the screen charts. */
 export interface SourceSet {
   windowStart: number;
   windowEnd: number;
@@ -248,6 +248,10 @@ export interface SourceSet {
   events7d: number;
   unparsed7d: number;
   search: SearchMeta;
+  /** The aggregate rows behind the set, by source, schema and UTC day, so the next refresh searches only the newest days. Never sent to a browser. */
+  dayRows?: Array<Record<string, unknown>>;
+  /** When every day of the window was last searched. */
+  fullReadAt?: number;
 }
 
 export interface SmimeCert {

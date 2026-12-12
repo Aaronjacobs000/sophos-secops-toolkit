@@ -36,7 +36,7 @@ import type {
 } from "../data/types.js";
 import type { DatasetName, DatasetValueMap, EngineStatus, Freshness } from "../services/engine.js";
 import type { Provider } from "../services/provider.js";
-import { mfaSet, searchWindow, signinSet, sourceSet } from "../mappers/search.js";
+import { mfaSet, searchWindow, signinSet, sourceSet, sourcesWindow } from "../mappers/search.js";
 import { aiDefenseWindow, applyAiDefenseFlow, mapAiDefenseDetail, mapAiDefenseOverview, unavailableAiDefense } from "../mappers/ai-defense.js";
 import type { AiDefenseDetailResponse, AiDefenseFlowResponse, AiDefenseOverviewResponse, AiDefenseRiskLevel } from "../vendor/sophos-core/index.js";
 
@@ -208,28 +208,30 @@ function buildSearch(tenant: TenantRecord, index: number, now: number, single: b
   const mfa = mfaSet({ values: mfaRows, userValues: userRows, usersTruncated: false, window, meta: demoMeta(now, mfaRows.length + userRows.length) });
 
   const sourceRows: Array<Record<string, unknown>> = [];
-  const day = (i: number) => new Date(Date.parse(`${new Date(window.start).toISOString().slice(0, 10)}T00:00:00Z`) + i * DAY).toISOString().slice(0, 10) + " 00:00:00";
+  // Data sources use the live window: the 7 UTC days the chart shows, today last.
+  const sourceWindow = sourcesWindow(now);
+  const day = (i: number) => new Date(sourceWindow.start + i * DAY).toISOString().slice(0, 10) + " 00:00:00";
   const feeds: Array<{ type: string; schemas: Array<[string, number]>; lastAgoH: number; stopAfterDay?: number }> = [
     { type: "ENDPOINT_SOPHOS", schemas: [["process", 9000], ["netflow", 52000], ["dnsquery", 11000], ["http", 13000], ["auth", 1300], ["filemod", 6500]], lastAgoH: 0.05 },
     { type: "MICROSOFT_GRAPH_SIGN_IN", schemas: [["auth", 320]], lastAgoH: 0.3 },
     { type: "SOPHOS_SFOS", schemas: [["netflow", 41000], ["http", 9000], ["nids", 120]], lastAgoH: 0.02 },
     { type: "MICROSOFT_DEFENDER_O365", schemas: [["email", 2100], ["cloudaudit", 900]], lastAgoH: 0.8 },
-    { type: "OKTA_SYSTEM_LOG", schemas: [["auth", 610], ["cloudaudit", 80]], lastAgoH: 31, stopAfterDay: 5 },
+    { type: "OKTA_SYSTEM_LOG", schemas: [["auth", 610], ["cloudaudit", 80]], lastAgoH: 31, stopAfterDay: 4 },
     { type: "CLOUDFLARE_HTTP", schemas: [["generic", 2600]], lastAgoH: 1.2 },
   ];
   for (const f of feeds) {
     const lastAt = now - f.lastAgoH * HOUR;
     for (const [schema, perDay] of f.schemas) {
-      for (let i = 0; i < 8; i++) {
+      for (let i = 0; i < 7; i++) {
         const t = Date.parse(day(i).replace(" ", "T") + "Z");
         if (t > lastAt || (f.stopAfterDay !== undefined && i > f.stopAfterDay)) continue;
-        const n = Math.round(perDay * scale * (0.7 + r() * 0.6) * (i === 0 || i === 7 ? 0.5 : 1));
+        const n = Math.round(perDay * scale * (0.7 + r() * 0.6) * (i === 6 ? 0.5 : 1));
         sourceRows.push({ sensor_type: f.type, schema_type: schema, event_time_usec_1d: day(i), row_count: n, max_event_time_usec: Math.min(lastAt, t + DAY - 1) * 1000 });
       }
     }
   }
-  const previous: SourceSet = { windowStart: window.start - DAY, windowEnd: window.end - DAY, days: [], events7d: 0, unparsed7d: 0, search: demoMeta(now, 0), sources: [{ sensorType: "AWS_CLOUDTRAIL", schemas: ["cloudaudit"], events7d: 1200, daily: [], unparsed7d: 0, lastEventAt: now - 9 * DAY, state: "quiet" }] };
-  const sources = sourceSet({ values: sourceRows, window, now, previous: index % 3 === 0 ? previous : null, meta: demoMeta(now, sourceRows.length) });
+  const previous: SourceSet = { windowStart: sourceWindow.start - DAY, windowEnd: sourceWindow.end - DAY, days: [], events7d: 0, unparsed7d: 0, search: demoMeta(now, 0), sources: [{ sensorType: "AWS_CLOUDTRAIL", schemas: ["cloudaudit"], events7d: 1200, daily: [], unparsed7d: 0, lastEventAt: now - 9 * DAY, state: "quiet" }] };
+  const sources = sourceSet({ values: sourceRows, window: sourceWindow, now, previous: index % 3 === 0 ? previous : null, meta: demoMeta(now, sourceRows.length) });
   return { signins, mfa, sources };
 }
 

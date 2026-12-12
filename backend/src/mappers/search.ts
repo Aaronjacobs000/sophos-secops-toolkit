@@ -74,6 +74,77 @@ export function sourcesQl(window: { start: number; end: number }): string {
   return `from ${SOURCE_SCHEMAS.join(", ")} ${qlWindow(window)} | aggregate count, max(event_time_usec) by sensor_type, 1d`;
 }
 
+function utcMidnight(ms: number): number {
+  return Math.floor(ms / DAY) * DAY;
+}
+
+/**
+ * N3's window: the UTC days the Sources screen charts, six whole days and
+ * today so far, ending on a quarter hour like every search. It starts at a
+ * UTC midnight so a refresh can keep the whole days it has already read.
+ */
+export function sourcesWindow(now: number, days = SEARCH_WINDOW_DAYS): { start: number; end: number } {
+  const end = Math.floor(now / SEARCH_BUCKET_MS) * SEARCH_BUCKET_MS;
+  return { start: utcMidnight(end) - (days - 1) * DAY, end };
+}
+
+/** A refresh reads again from the UTC midnight before this point, so events that arrive a little late still count. */
+export const SOURCES_SETTLE_MS = 2 * HOUR;
+/** Every day of the window is read again at least this often, for events that arrive later than that. */
+export const SOURCES_FULL_READ_MS = 24 * HOUR;
+
+/** The aggregate fields N3 keeps between refreshes. */
+const DAY_ROW_FIELDS = ["sensor_type", "schema_type", "event_time_usec_1d", "row_count", "max_event_time_usec"] as const;
+
+/**
+ * N3 aggregate rows cut down to what sourceSet reads, keeping only rows whose
+ * UTC day is `from`'s day or later. Those are the days the search answered
+ * for; kept rows answer for the earlier ones, and a row counted twice would
+ * inflate the totals. A row without a day can't be kept by day.
+ */
+export function sourceDayRows(values: Row[], from: number): Row[] {
+  const first = dayKey(from);
+  return values
+    .filter((v) => {
+      const day = bucketDay(v.event_time_usec_1d);
+      return day !== null && day >= first;
+    })
+    .map((v) => Object.fromEntries(DAY_ROW_FIELDS.map((k) => [k, v[k] ?? null])));
+}
+
+export interface SourcesPlan {
+  /** What to search: the whole window, or only its newest days. */
+  query: { start: number; end: number };
+  /** The last read's rows for the window's days before query.start, used as they are. */
+  kept: Row[];
+  full: boolean;
+}
+
+/**
+ * What an N3 refresh must search. The whole window when there is nothing
+ * sound to build on: no earlier read, one in the old shape, one that came
+ * back partial or truncated, or a whole read more than a day old. Otherwise
+ * only from the UTC midnight before the settle margin (today, plus yesterday
+ * in the first two hours of a UTC day), with the earlier days of the window
+ * kept from the last read. Either way the search covers only days the screen
+ * shows: nothing outside the window is read or kept.
+ */
+export function sourcesPlan(window: { start: number; end: number }, previous: SourceSet | null, now: number): SourcesPlan {
+  const full: SourcesPlan = { query: window, kept: [], full: true };
+  if (!previous?.dayRows || previous.fullReadAt === undefined || now - previous.fullReadAt >= SOURCES_FULL_READ_MS) return full;
+  if (previous.search.outcome !== "ALL" || previous.search.truncated) return full;
+  if (previous.windowStart > window.start || previous.windowEnd > window.end) return full;
+  const from = Math.min(utcMidnight(window.end - SOURCES_SETTLE_MS), utcMidnight(previous.windowEnd - SOURCES_SETTLE_MS));
+  if (from <= window.start) return full;
+  const first = dayKey(window.start);
+  const before = dayKey(from);
+  const kept = previous.dayRows.filter((r) => {
+    const day = bucketDay(r.event_time_usec_1d);
+    return day !== null && day >= first && day < before;
+  });
+  return { query: { start: from, end: window.end }, kept, full: false };
+}
+
 // ---------------------------------------------------------------- helpers
 
 type Row = Record<string, unknown>;
@@ -394,7 +465,8 @@ export function sourceState(lastEventAt: number | null, now: number, inWindow: b
 /**
  * Shapes the N3 aggregate (count and newest event per sensor type, schema and
  * UTC day). A source the previous refresh saw that is missing now is kept as
- * silent until its last event is 30 days old.
+ * silent until its last event is 30 days old. Every row counts towards the
+ * totals, so callers pass only rows inside the window.
  */
 export function sourceSet(args: { values: Row[]; window: { start: number; end: number }; now: number; previous: SourceSet | null; meta: SearchMeta }): SourceSet {
   const days: string[] = [];

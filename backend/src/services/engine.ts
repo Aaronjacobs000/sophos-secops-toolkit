@@ -14,8 +14,8 @@
  *
  * Search GraphQL jobs (sign-ins, MFA, data sources) cost at least three calls
  * a search, so they refresh every 15 minutes only while a screen shows that
- * tenant, and daily otherwise; the MSP wall's worst tenants don't speed them
- * up, and no more than two run at once.
+ * tenant (data sources hourly), and daily otherwise; the MSP wall's worst
+ * tenants don't speed them up, and no more than two run at once.
  */
 
 import { EventEmitter } from "node:events";
@@ -58,7 +58,7 @@ import {
   fetchSmime,
   fetchSources,
 } from "../data/fetchers.js";
-import { searchWindow } from "../mappers/search.js";
+import { searchWindow, sourcesWindow } from "../mappers/search.js";
 import { aiDefenseWindow } from "../mappers/ai-defense.js";
 import { endpointSnapshot } from "../mappers/views.js";
 import { log, maskSecrets, registerSecret } from "../log.js";
@@ -100,6 +100,16 @@ function searchInterval(_multi: boolean, onScreen: boolean): number {
   return onScreen ? 15 * MIN : 24 * HOUR;
 }
 
+/**
+ * Data sources search 26 schemas, so each run uses several of the tenant's
+ * 100 concurrent query shares and scans every schema. Hourly on screen is
+ * enough for a screen whose states turn on a day without events, and each
+ * refresh reads only the newest days again (fetchSources).
+ */
+function sourcesInterval(_multi: boolean, onScreen: boolean): number {
+  return onScreen ? HOUR : 24 * HOUR;
+}
+
 function onFusion(e: Engine, t: string): boolean {
   return e.get("generation", t)?.generation === "fusion";
 }
@@ -137,7 +147,7 @@ const SPECS: DatasetSpec[] = [
   // Search GraphQL answers for Fusion tenants only.
   { name: "signins", base: 3, search: true, interval: searchInterval, applies: onFusion, fetch: (e, t) => fetchSignins(e.core, t, searchWindow(Date.now())) },
   { name: "mfa", base: 3, search: true, interval: searchInterval, applies: onFusion, fetch: (e, t) => fetchMfa(e.core, t, searchWindow(Date.now())) },
-  { name: "sources", base: 4, search: true, interval: searchInterval, applies: onFusion, fetch: (e, t) => fetchSources(e.core, t, searchWindow(Date.now()), e.get("sources", t)) },
+  { name: "sources", base: 4, search: true, interval: sourcesInterval, applies: onFusion, fetch: (e, t) => fetchSources(e.core, t, sourcesWindow(Date.now()), e.get("sources", t)) },
 ];
 
 /** Most Search GraphQL jobs running at once, so polling never ties up the other refreshes. */

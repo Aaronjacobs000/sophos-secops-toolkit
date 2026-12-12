@@ -81,7 +81,10 @@ function fill(d, first) {
   setKpi("sources", c.live + c.quiet, h("span", { class: "dim", text: `${num(c.live)} live in the last 24 h` }));
   setKpi("quiet", c.quiet, h("span", { class: c.quiet ? "t-warn" : "t-good" }, icon(c.quiet ? "warning" : "check", 13), c.quiet ? " No events for a day" : " Every source sent today"), c.quiet > 0);
   setKpi("silent", c.silent, h("span", { class: c.silent ? "t-bad" : "dim", text: c.silent ? " Seen before, nothing in 7 days" : "None missing" }), c.silent > 0);
-  setKpi("events", m.events7d, h("span", { class: "dim", text: `About ${compact(m.events7d / 7)} a day` }), false, compact);
+  // The window ends part way through today, so the daily figure is the mean of the whole days.
+  const whole = m.daily.slice(0, -1);
+  const perDay = whole.length ? whole.reduce((a, n) => a + n, 0) / whole.length : m.events7d / 7;
+  setKpi("events", m.events7d, h("span", { class: "dim", text: `About ${compact(perDay)} a day` }), false, compact);
   setKpi("unparsed", m.unparsed7d, h("span", { class: "dim", text: m.events7d ? `${((m.unparsed7d / m.events7d) * 100).toFixed(1)}% of events` : "" }), false, compact);
 
   // Events per day
