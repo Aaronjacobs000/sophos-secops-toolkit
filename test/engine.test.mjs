@@ -203,6 +203,46 @@ test("a search Sophos refuses marks the dataset no-access instead of retrying ev
   cache.close();
 });
 
+test("a Search 429 on one tenant holds that tenant's searches; cases and the other tenants' searches carry on", async () => {
+  const cache = new EncryptedCache(path.join(root, "data", `search429-${Math.random()}.db`));
+  await cache.open();
+  const fake = fakeSophos({ kind: "partner" });
+  const A = UUID(11);
+  let refused = 0;
+  const sophos = async (url, init = {}) => {
+    const body = typeof init.body === "string" ? init.body : "";
+    if (String(url).includes("api.taegis.sophos.com") && body.includes("mutation GetOrCreateSearch") && init.headers?.["X-Tenant-ID"] === A) {
+      refused++;
+      return new Response(JSON.stringify({ error: "TooManyRequests" }), { status: 429, headers: { "Retry-After": "3600", "Content-Type": "application/json" } });
+    }
+    return fake(url, init);
+  };
+  const engine = new Engine({ credentialId: "cred-429", label: "429", clientId: "fake-client-id-1234", clientSecret: "fake-client-secret-5678", cache, baseFetch: sophos, autoSchedule: false });
+  await engine.start();
+  const B = engine.tenants.find((t) => t.id !== A).id;
+  for (const t of [A, B]) cache.put(`cred-429:generation:${t}`, { generation: "fusion", xdrOwnership: "securityOperations" });
+  const spec = (name) => DATASET_SPECS.find((x) => x.name === name);
+  const started = Date.now();
+  await engine.run(spec("sources"), A);
+  assert.ok(Date.now() - started < 5_000, "the hour-long Retry-After is not slept out in the job");
+  assert.equal(refused, 1, "sent once, not retried into the limit");
+  assert.match(engine.freshness([A], ["sources"])[0].lastError, /HTTP 429/);
+  assert.equal(engine.limiter.stats().pausedFor, 0, "the credential is not paused");
+  await engine.run(spec("cases"), A);
+  await engine.run(spec("sources"), B);
+  assert.ok(engine.get("cases", A), "tenant A's cases still refresh");
+  assert.ok(engine.get("sources", B), "tenant B's searches still run");
+  // Both tenants on screen: only B's searches are due; A's wait for the hour, and its cases do not.
+  engine.focus(["sources", "signins", "mfa", "cases"], [A, B]);
+  const due = engine.dueJobs();
+  assert.ok(!due.some((j) => j.spec.search && j.tenantId === A), "no search is started on tenant A while Sophos holds it");
+  assert.ok(due.some((j) => j.spec.search && j.tenantId === B));
+  assert.ok(due.some((j) => j.spec.name === "detections" && j.tenantId === A), "tenant A's other data stays on the schedule");
+  assert.equal(refused, 1);
+  engine.stop();
+  cache.close();
+});
+
 test("the Search screens drop out once every tenant is known to be Classic", async () => {
   const { engine, cache } = await engineFor("partner");
   assert.ok(screensFor(engine).includes("signins"), "kept while the API generation is unknown");

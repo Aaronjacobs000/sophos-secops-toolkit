@@ -20,7 +20,7 @@
 
 import { EventEmitter } from "node:events";
 import { createSophosCore, SophosApiRequestError, type SophosCore, type SophosTenant } from "../vendor/sophos-core/index.js";
-import { callPriority, createGuardedFetch, type CallRecord } from "../sophos/guard.js";
+import { callPriority, createGuardedFetch, searchPauseMs, type CallRecord } from "../sophos/guard.js";
 import { PRIORITY, RateLimiter } from "../sophos/rate-limiter.js";
 import { detectContext, type AppContext } from "../sophos/context.js";
 import { mapTenant } from "../mappers/api.js";
@@ -423,6 +423,8 @@ export class Engine extends EventEmitter {
         const key = this.key(spec.name, tenant.id);
         const state = this.jobState(key);
         if (state.running || state.retryAt > now) continue;
+        // Sophos asked for this tenant's searches to wait (a Search 429): start none until then.
+        if (spec.search && searchPauseMs(this.limiter, tenant.id, now) > 0) continue;
         const fetchedAt = this.cache.get(key)?.fetchedAt ?? 0;
         const age = now - fetchedAt;
         if (age < this.intervalFor(spec, tenant.id, now)) continue;

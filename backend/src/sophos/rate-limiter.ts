@@ -6,8 +6,9 @@
  * minute and 900 an hour by default, counted over sliding windows, so no
  * minute ever reaches 100 however the calls bunch up. Waiting calls are served
  * by priority (what is on screen first), then in arrival order. A 429 pauses
- * the whole credential for Retry-After seconds, with jitter, rather than
- * letting every caller retry on its own.
+ * the whole credential for Retry-After seconds (at most a minute), with
+ * jitter, rather than letting every caller retry on its own. A 429 on work
+ * Sophos limits apart (one tenant's searches) pauses only that scope.
  */
 
 export const PRIORITY = { interactive: 0, onScreen: 1, background: 2 } as const;
@@ -32,6 +33,17 @@ interface Waiter {
 const MINUTE = 60_000;
 const HOUR = 3_600_000;
 
+/**
+ * Longest one 429 pauses the whole credential. Sophos enforces its API limit
+ * per minute, so a minute clears it; a longer Retry-After (a Search quota,
+ * say) held every tenant's cases and detections that long.
+ */
+export const MAX_PAUSE_MS = MINUTE;
+/** Longest a scoped pause lasts: the longest window the Search limits name (createSearch per rolling 12 hours). */
+export const MAX_SCOPE_PAUSE_MS = 12 * HOUR;
+/** The pause when Sophos names no wait. */
+const DEFAULT_PAUSE_MS = 30_000;
+
 /** A budget from the environment, or the default when the value is missing, empty or not a positive number ("80/min" would turn limiting off). */
 function envBudget(name: string, fallback: number): number {
   const n = Number(process.env[name]);
@@ -46,6 +58,7 @@ export class RateLimiter {
   private seq = 0;
   private timer: unknown = null;
   private pausedUntil = 0;
+  private scopes = new Map<string, number>();
   private now: () => number;
   private setTimer: (fn: () => void, ms: number) => unknown;
   private clearTimer: (handle: unknown) => void;
@@ -109,16 +122,39 @@ export class RateLimiter {
     }
   }
 
-  /** Sophos said 429: hold every call on this credential for Retry-After (default 30 s), plus jitter. */
+  /** Sophos said 429: hold every call on this credential for Retry-After (default 30 s, at most a minute), plus jitter. */
   backoff(retryAfterSeconds?: number | null): void {
-    const base = retryAfterSeconds && retryAfterSeconds > 0 ? retryAfterSeconds * 1000 : 30_000;
-    const until = this.now() + base + Math.round(this.random() * 2000);
+    const asked = retryAfterSeconds && retryAfterSeconds > 0 ? retryAfterSeconds * 1000 : DEFAULT_PAUSE_MS;
+    const until = this.now() + Math.min(asked, MAX_PAUSE_MS) + Math.round(this.random() * 2000);
     this.pausedUntil = Math.max(this.pausedUntil, until);
     if (this.timer !== null) {
       this.clearTimer(this.timer);
       this.timer = null;
     }
     this.pump();
+  }
+
+  /**
+   * Sophos said 429 to work it limits apart from the credential (one tenant's
+   * searches): hold that scope for Retry-After (default 30 s, at most 12
+   * hours) and leave every other call alone. No jitter: the client's own
+   * retry, timed by the same Retry-After, must find the scope open. Nothing
+   * queues on a scope; callers ask scopeWaitMs before they send.
+   */
+  pauseScope(scope: string, retryAfterMs: number | null): void {
+    const until = this.now() + Math.min(Math.max(0, retryAfterMs ?? DEFAULT_PAUSE_MS), MAX_SCOPE_PAUSE_MS);
+    this.scopes.set(scope, Math.max(this.scopes.get(scope) ?? 0, until));
+  }
+
+  /** How long work in this scope must still wait, or 0. */
+  scopeWaitMs(scope: string, at = this.now()): number {
+    const until = this.scopes.get(scope);
+    if (until === undefined) return 0;
+    if (until <= at) {
+      this.scopes.delete(scope);
+      return 0;
+    }
+    return until - at;
   }
 
   stats(at = this.now()): { lastMinute: number; lastHour: number; queued: number; pausedFor: number; perMinute: number; perHour: number } {

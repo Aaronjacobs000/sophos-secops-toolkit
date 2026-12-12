@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { assertReadOnly, createGuardedFetch, graphqlOperation, ReadOnlyViolationError, ALLOWED_GRAPHQL_OPERATIONS, ALLOWED_GRAPHQL_MUTATIONS, allowedSearchMutation } from "../backend/dist/sophos/guard.js";
+import { assertReadOnly, createGuardedFetch, graphqlOperation, ReadOnlyViolationError, ALLOWED_GRAPHQL_OPERATIONS, ALLOWED_GRAPHQL_MUTATIONS, allowedSearchMutation, searchPauseMs } from "../backend/dist/sophos/guard.js";
+import { SophosRateLimitError } from "../backend/dist/vendor/sophos-core/index.js";
 import { CREATE_SEARCH, GET_OR_CREATE_SEARCH, SEARCH_STATUS, SEARCH_RESULTS } from "../backend/dist/vendor/sophos-core/fusion/queries/search.js";
 import { RateLimiter } from "../backend/dist/sophos/rate-limiter.js";
 import { LIST_CASES, TENANT_XDR_OWNERSHIP, CREATE_CASE, UPDATE_CASE, ADD_CASE_COMMENT } from "../backend/dist/vendor/sophos-core/fusion/queries/cases.js";
@@ -84,11 +85,93 @@ test("a 429 from Sophos pauses the credential's limiter", async () => {
 
 test("a 429 with a Retry-After date pauses the limiter until that date", async () => {
   const limiter = new RateLimiter();
-  const at = new Date(Math.ceil(Date.now() / 1000) * 1000 + 90_000).toUTCString();
+  const at = new Date(Math.ceil(Date.now() / 1000) * 1000 + 50_000).toUTCString();
   const f = createGuardedFetch({ limiter, baseFetch: async () => new Response("{}", { status: 429, headers: { "Retry-After": at } }) });
   await f(`${REGION}/endpoint/v1/endpoints`);
   const { pausedFor } = limiter.stats();
-  assert.ok(pausedFor >= 88_000 && pausedFor <= 93_000, `paused ${pausedFor} ms, not the 30 s default`);
+  assert.ok(pausedFor >= 48_000 && pausedFor <= 53_000, `paused ${pausedFor} ms, not the 30 s default`);
+});
+
+test("a long Retry-After pauses the whole credential for a minute at most", async () => {
+  const limiter = new RateLimiter();
+  const f = createGuardedFetch({ limiter, baseFetch: async () => new Response("{}", { status: 429, headers: { "Retry-After": "3600" } }) });
+  await f(`${REGION}/endpoint/v1/endpoints`);
+  const { pausedFor } = limiter.stats();
+  assert.ok(pausedFor >= 59_000 && pausedFor <= 62_000, `paused ${pausedFor} ms, not an hour`);
+});
+
+// ------------------------------------------------------------------ Search 429s
+
+const TENANT_A = "00000000-0000-4000-a000-0000000000a1";
+const TENANT_B = "00000000-0000-4000-a000-0000000000b2";
+const onTenant = (tenantId, body) => ({ method: "POST", headers: { Authorization: "Bearer t", "X-Tenant-ID": tenantId, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+const startSearch = (tenantId) => onTenant(tenantId, { query: GET_OR_CREATE_SEARCH, variables: { input: { text: "from auth earliest=-1h | aggregate count" } } });
+const searchResults = (tenantId) => onTenant(tenantId, { query: SEARCH_RESULTS, variables: { urn: "urn:search:x", limit: 1000 } });
+const listCases = (tenantId) => onTenant(tenantId, { query: LIST_CASES, variables: {} });
+
+/** A guarded fetch whose Sophos answers 429 to `limitedWhen(init)` and 200 to everything else, on a fake clock. */
+function searchHarness(limitedWhen, retryAfter = "3600") {
+  let now = 1_000_000_000;
+  const limiter = new RateLimiter({ now: () => now, random: () => 0 });
+  const sent = [];
+  const f = createGuardedFetch({
+    limiter,
+    baseFetch: async (input, init) => {
+      sent.push(init);
+      return limitedWhen({ headers: init.headers ?? {}, body: String(init.body ?? "") }) ? new Response("{}", { status: 429, headers: { "Retry-After": retryAfter } }) : new Response('{"data":{}}');
+    },
+  });
+  return { f, limiter, sent, advance: (ms) => (now += ms) };
+}
+
+test("a 429 on starting a search holds that tenant's searches and nothing else", async () => {
+  const h = searchHarness((init) => init.headers["X-Tenant-ID"] === TENANT_A && init.body.includes("GetOrCreateSearch"));
+  assert.equal((await h.f(GQL, startSearch(TENANT_A))).status, 429);
+  assert.equal(h.limiter.stats().pausedFor, 0, "the credential is not paused");
+  assert.ok(Math.abs(searchPauseMs(h.limiter, TENANT_A) - 3_600_000) < 1000, "tenant A's searches wait the hour Sophos asked for");
+  assert.equal(searchPauseMs(h.limiter, TENANT_B), 0);
+  const before = h.sent.length;
+  const refused = await h.f(GQL, startSearch(TENANT_A)).then(() => null, (e) => e);
+  assert.ok(refused instanceof SophosRateLimitError, String(refused));
+  assert.match(refused.message, /Search on this tenant \(HTTP 429\)\. Its searches wait about 60 min more; other calls carry on/);
+  assert.ok(refused.retryAfterMs > 3_590_000);
+  assert.equal(h.sent.length, before, "refused before it was sent");
+  assert.equal(h.limiter.total, 1, "and without a limiter slot");
+  // Everything else on the credential, tenant A's cases included, carries on, and so do other tenants' searches.
+  assert.equal((await h.f(GQL, listCases(TENANT_A))).status, 200);
+  assert.equal((await h.f(`${REGION}/endpoint/v1/endpoints`, { headers: { "X-Tenant-ID": TENANT_A } })).status, 200);
+  assert.equal((await h.f(GQL, startSearch(TENANT_B))).status, 200);
+  assert.equal(h.sent.length, before + 3);
+  h.advance(3_600_000);
+  assert.equal((await h.f(GQL, searchResults(TENANT_A))).status, 200, "after the hour, tenant A searches again");
+});
+
+test("a 429 on reading results holds every tenant's searches, which Sophos limits per caller", async () => {
+  const h = searchHarness((init) => init.body.includes("SearchResults"), "600");
+  assert.equal((await h.f(GQL, searchResults(TENANT_A))).status, 429);
+  assert.equal(h.limiter.stats().pausedFor, 0);
+  for (const t of [TENANT_A, TENANT_B]) {
+    await assert.rejects(h.f(GQL, startSearch(t)), /Search results for this credential \(HTTP 429\)\. Searches on every tenant wait about 10 min more/);
+    assert.ok(searchPauseMs(h.limiter, t) > 599_000);
+  }
+  assert.equal((await h.f(GQL, listCases(TENANT_B))).status, 200, "cases and detections are not searches");
+});
+
+test("the client's own retry, timed by Retry-After, is let through", async () => {
+  const h = searchHarness((init) => init.body.includes("GetOrCreateSearch") && h.sent.length === 1, "5");
+  assert.equal((await h.f(GQL, startSearch(TENANT_A))).status, 429);
+  h.advance(4_500);
+  assert.equal((await h.f(GQL, startSearch(TENANT_A))).status, 200, "half a second early still goes");
+  assert.equal(h.sent.length, 2);
+});
+
+test("a search 429 without Retry-After holds the tenant's searches 30 s, and at most 12 hours whatever it asks", async () => {
+  const none = searchHarness((init) => init.body.includes("GetOrCreateSearch"), "");
+  await none.f(GQL, startSearch(TENANT_A));
+  assert.equal(searchPauseMs(none.limiter, TENANT_A), 30_000);
+  const long = searchHarness((init) => init.body.includes("GetOrCreateSearch"), String(3 * 86_400));
+  await long.f(GQL, startSearch(TENANT_A));
+  assert.equal(searchPauseMs(long.limiter, TENANT_A), 12 * 3_600_000);
 });
 
 test("a 429 from the GeoIP download host does not pause the Sophos credential", async () => {

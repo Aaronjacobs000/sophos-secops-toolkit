@@ -91,6 +91,47 @@ test("a 429 pauses the whole credential for Retry-After", async () => {
   assert.equal(done, true);
 });
 
+test("a long Retry-After pauses the credential for a minute at most", async () => {
+  const c = clock();
+  const rl = limiter(c);
+  rl.backoff(3600);
+  assert.equal(rl.stats().pausedFor, 60_000);
+  let done = false;
+  rl.acquire().then(() => (done = true));
+  await c.advance(59_000);
+  assert.equal(done, false);
+  await c.advance(2_000);
+  assert.equal(done, true, "cases and detections go again after a minute, not an hour");
+});
+
+test("a scoped pause holds only its own scope", async () => {
+  const c = clock();
+  const rl = limiter(c);
+  rl.pauseScope("search:a", 3_600_000);
+  assert.equal(rl.scopeWaitMs("search:a"), 3_600_000);
+  assert.equal(rl.scopeWaitMs("search:b"), 0);
+  assert.equal(rl.stats().pausedFor, 0, "the credential is not paused");
+  let done = false;
+  rl.acquire().then(() => (done = true));
+  await c.advance(0);
+  assert.equal(done, true, "every other call still gets a slot");
+  rl.pauseScope("search:a", 60_000);
+  assert.equal(rl.scopeWaitMs("search:a"), 3_600_000, "a shorter answer never cuts a longer pause short");
+  await c.advance(3_600_000);
+  assert.equal(rl.scopeWaitMs("search:a"), 0);
+});
+
+test("a scoped pause defaults to 30 s, honours a zero wait, and stops at 12 hours", () => {
+  const c = clock();
+  const rl = limiter(c);
+  rl.pauseScope("none", null);
+  rl.pauseScope("zero", 0);
+  rl.pauseScope("long", 3 * 86_400_000);
+  assert.equal(rl.scopeWaitMs("none"), 30_000);
+  assert.equal(rl.scopeWaitMs("zero"), 0, "Retry-After: 0 means now");
+  assert.equal(rl.scopeWaitMs("long"), 12 * 3_600_000);
+});
+
 test("without Retry-After it backs off 30 s", async () => {
   const c = clock();
   const rl = limiter(c);

@@ -27,11 +27,13 @@
  *     check never saw.
  *
  * It also takes a slot from the credential's rate limiter for every API call
- * and tells the limiter about a 429, so the whole credential backs off.
+ * and tells the limiter about a 429, so the whole credential backs off (for a
+ * minute at most). A 429 on a search holds only the searches it limits, and
+ * a search call in a held scope is refused here before it is sent.
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { refuseRedirect, retryAfterMs, type FetchLike } from "../vendor/sophos-core/index.js";
+import { refuseRedirect, retryAfterMs, SophosRateLimitError, type FetchLike } from "../vendor/sophos-core/index.js";
 import { PRIORITY, type RateLimiter } from "./rate-limiter.js";
 
 export class ReadOnlyViolationError extends Error {
@@ -538,6 +540,48 @@ export function assertReadOnly(input: string, init: globalThis.RequestInit = {},
   throw new ReadOnlyViolationError(`${host} is not a Sophos API host`);
 }
 
+/** The Search GraphQL operations, which Sophos limits apart from the rest of the API. */
+const SEARCH_OPERATIONS = new Set(["CreateSearch", "GetOrCreateSearch", "SearchStatus", "SearchResults"]);
+/** The scope searchResults counts against: Sophos limits it per caller, across every tenant. */
+const SEARCH_CALLER_SCOPE = "search";
+const tenantSearchScope = (tenantId: string) => `search:${tenantId}`;
+/** A search call this close to the end of its scope's pause goes anyway: it is the client's own retry, timed by the same Retry-After. */
+const SCOPE_GRACE_MS = 1_000;
+
+function headerValue(headers: globalThis.HeadersInit | undefined, name: string): string | null {
+  if (!headers) return null;
+  if (headers instanceof Headers) return headers.get(name);
+  const entries: Array<[string, string]> = Array.isArray(headers) ? headers.map(([k, v]) => [String(k), String(v)]) : Object.entries(headers);
+  const hit = entries.find(([key]) => key.toLowerCase() === name);
+  return hit ? hit[1] : null;
+}
+
+/**
+ * The limiter scope a 429 on this call pauses, or null when the call is not
+ * a search. Sophos limits createSearch per tenant, status polls per search
+ * and searchResults per caller, apart from the per-credential API limit
+ * (Search limits and fair use, 10/12/2026). So a 429 on starting or polling
+ * a search holds that tenant's searches, one on searchResults holds every
+ * tenant's searches, and neither holds cases, detections or anything else.
+ */
+function searchScope(host: string, init: globalThis.RequestInit): { scope: string; tenantId: string | null } | null {
+  if (host !== GRAPHQL_HOST) return null;
+  const operation = operationOf(init);
+  if (!operation || !SEARCH_OPERATIONS.has(operation)) return null;
+  const tenantId = headerValue(init.headers, "x-tenant-id");
+  return { scope: operation === "SearchResults" || !tenantId ? SEARCH_CALLER_SCOPE : tenantSearchScope(tenantId), tenantId };
+}
+
+/** How long this credential's searches on a tenant must still wait after a Search 429, or 0. */
+export function searchPauseMs(limiter: RateLimiter, tenantId: string | null, at?: number): number {
+  return Math.max(limiter.scopeWaitMs(SEARCH_CALLER_SCOPE, at), tenantId ? limiter.scopeWaitMs(tenantSearchScope(tenantId), at) : 0);
+}
+
+function waitText(ms: number): string {
+  const minutes = Math.ceil(ms / 60_000);
+  return ms < 90_000 ? `${Math.ceil(ms / 1000)} s` : minutes < 120 ? `${minutes} min` : `${Math.round(minutes / 60)} h`;
+}
+
 /** Carries the caller's priority down to the limiter without threading it through sophos-core. */
 export const callPriority = new AsyncLocalStorage<number>();
 
@@ -579,6 +623,18 @@ export function createGuardedFetch(options: GuardOptions): FetchLike {
     const url = assertReadOnly(input, init, { allowDownloads: options.allowDownloads?.() ?? false });
     const limited = isRateLimitedHost(url.hostname);
     const sophos = url.hostname !== DOWNLOAD_HOST;
+    const search = searchScope(url.hostname, init);
+    if (search) {
+      // Sophos asked for these searches to wait: refuse now, without a limiter slot, so the caller is not held.
+      const wait = searchPauseMs(options.limiter, search.tenantId);
+      if (wait > SCOPE_GRACE_MS) {
+        const message =
+          options.limiter.scopeWaitMs(SEARCH_CALLER_SCOPE) >= wait
+            ? `Sophos rate-limited Search results for this credential (HTTP 429). Searches on every tenant wait about ${waitText(wait)} more; other calls carry on.`
+            : `Sophos rate-limited Search on this tenant (HTTP 429). Its searches wait about ${waitText(wait)} more; other calls carry on.`;
+        throw new SophosRateLimitError(message, wait);
+      }
+    }
     if (limited) await options.limiter.acquire(callPriority.getStore() ?? PRIORITY.background);
     const started = Date.now();
     let response: Response;
@@ -597,7 +653,8 @@ export function createGuardedFetch(options: GuardOptions): FetchLike {
     if (response.status === 429 && sophos) {
       // Seconds or an HTTP date; Number() read a date as NaN, so the pause fell back to 30 s.
       const waitMs = retryAfterMs(response.headers.get("Retry-After"));
-      options.limiter.backoff(waitMs === null ? null : waitMs / 1000);
+      if (search) options.limiter.pauseScope(search.scope, waitMs);
+      else options.limiter.backoff(waitMs === null ? null : waitMs / 1000);
     }
     if (limited) {
       const record: CallRecord = {
