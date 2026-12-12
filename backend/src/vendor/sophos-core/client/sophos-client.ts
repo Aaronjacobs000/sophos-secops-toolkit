@@ -11,7 +11,7 @@
 import type { TokenManager } from "../auth/token-manager.js";
 import type { TenantResolver } from "./tenant-resolver.js";
 import type { SophosApiError } from "../types/sophos.js";
-import { buildUrl, defaultFetch, SophosRedirectError, type FetchLike } from "../http.js";
+import { buildUrl, defaultFetch, MAX_RATE_LIMIT_WAIT_MS, rateLimitMessage, SophosRateLimitError, SophosRedirectError, type FetchLike } from "../http.js";
 import { log } from "../logger.js";
 
 /**
@@ -176,8 +176,15 @@ export class SophosClient {
         }
 
         if (response.status === 429) {
-          // Rate limited: wait and retry
-          const waitMs = retryAfterMs(response.headers.get("Retry-After")) ?? 5000;
+          // Rate limited: wait and retry, unless the wait is long or this was the last attempt.
+          // Sleeping out a long Retry-After held the caller that long, and on the last attempt
+          // the loop ended in a bare "Request failed after retries". (SecOps Toolkit local
+          // modification, 13/12/2026.)
+          const asked = retryAfterMs(response.headers.get("Retry-After"));
+          const waitMs = asked ?? 5000;
+          if (waitMs > MAX_RATE_LIMIT_WAIT_MS || attempt >= retries) {
+            throw new SophosRateLimitError(rateLimitMessage(asked), asked);
+          }
           log().warn(`[sophos-client] Rate limited, waiting ${waitMs}ms (attempt ${attempt + 1})`);
           await this.sleep(waitMs);
           continue;
@@ -223,6 +230,11 @@ export class SophosClient {
         // A redirect gets the same answer every time, and Sophos did nothing
         // with the request. (SecOps Toolkit local modification, 30/10/2026.)
         if (lastError instanceof SophosRedirectError) {
+          throw lastError;
+        }
+
+        // A 429 handed back is the caller's to time. (SecOps Toolkit local modification, 13/12/2026.)
+        if (lastError instanceof SophosRateLimitError) {
           throw lastError;
         }
 

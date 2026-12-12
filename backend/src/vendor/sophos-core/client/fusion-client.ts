@@ -23,7 +23,7 @@
  */
 
 import { SOPHOS_FUSION_GRAPHQL_URL } from "../config.js";
-import { defaultFetch, SophosRedirectError, type FetchLike } from "../http.js";
+import { defaultFetch, MAX_RATE_LIMIT_WAIT_MS, rateLimitMessage, SophosRateLimitError, SophosRedirectError, type FetchLike } from "../http.js";
 import { log } from "../logger.js";
 import { isTenantNotOnFusion } from "../fusion/case-reference-data.js";
 import type { TokenManager } from "../auth/token-manager.js";
@@ -279,7 +279,14 @@ export class FusionClient {
         }
 
         if (response.status === 429) {
-          const waitMs = retryAfterMs(response.headers.get("Retry-After")) ?? this.backoffBaseMs * 5;
+          // A long Retry-After, or a 429 on the last attempt, goes back to the caller rather
+          // than holding it (and the work queued behind it) for the whole wait. (SecOps
+          // Toolkit local modification, 13/12/2026.)
+          const asked = retryAfterMs(response.headers.get("Retry-After"));
+          const waitMs = asked ?? this.backoffBaseMs * 5;
+          if (waitMs > MAX_RATE_LIMIT_WAIT_MS || attempt >= this.retries) {
+            throw new SophosRateLimitError(rateLimitMessage(asked), asked);
+          }
           log().warn(
             `[fusion-client] Rate limited, waiting ${waitMs}ms (attempt ${attempt + 1})`
           );
@@ -328,6 +335,11 @@ export class FusionClient {
 
         // Don't retry on 4xx client errors
         if (/Sophos Fusion API error 4\d\d:/.test(lastError.message)) {
+          throw lastError;
+        }
+
+        // A 429 handed back is the caller's to time. (SecOps Toolkit local modification, 13/12/2026.)
+        if (lastError instanceof SophosRateLimitError) {
           throw lastError;
         }
 

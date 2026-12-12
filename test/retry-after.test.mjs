@@ -3,7 +3,7 @@
 // and the retry went at once. fetch is scripted and sleep recorded; no network.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { SophosClient, FusionClient, retryAfterMs } from "../backend/dist/vendor/sophos-core/index.js";
+import { SophosClient, FusionClient, retryAfterMs, SophosRateLimitError, MAX_RATE_LIMIT_WAIT_MS } from "../backend/dist/vendor/sophos-core/index.js";
 
 const TENANT = "00000000-0000-4000-a000-000000000011";
 
@@ -19,7 +19,7 @@ function scripted(make, answers) {
   client.sleep = async (ms) => {
     waits.push(ms);
   };
-  return { client, waits };
+  return { client, waits, calls: () => n };
 }
 
 const rest = (fetch) => new SophosClient({ getToken: async () => "token" }, { resolveApiHost: async () => "https://api-eu01.central.sophos.com" }, fetch);
@@ -65,4 +65,45 @@ test("seconds still work, and an unreadable header falls back to the default wai
   const graph = scripted(fusion, [limited("2"), limited("later"), ok({ data: { tenant: { id: TENANT } } })]);
   await graph.client.query(TENANT, "query { tenant { id } }");
   assert.deepEqual(graph.waits, [2000, 5]);
+});
+
+test("a Retry-After over a minute is handed back at once, not slept out", async () => {
+  assert.equal(MAX_RATE_LIMIT_WAIT_MS, 60_000);
+  for (const [name, make, call] of [
+    ["REST", rest, (c) => c.tenantRequest(TENANT, "/common/v1/alerts")],
+    ["Fusion", fusion, (c) => c.query(TENANT, "query { tenant { id } }")],
+  ]) {
+    const { client, waits, calls } = scripted(make, [limited("3600"), ok({ items: [], data: { tenant: { id: TENANT } } })]);
+    const err = await call(client).then(() => null, (e) => e);
+    assert.ok(err instanceof SophosRateLimitError, `${name}: ${err}`);
+    assert.equal(err.status, 429);
+    assert.equal(err.retryAfterMs, 3_600_000, `${name} says what Sophos asked for`);
+    assert.match(err.message, /HTTP 429\) and asked to wait 3600 s/);
+    assert.deepEqual(waits, [], `${name} did not sleep an hour holding the caller`);
+    assert.equal(calls(), 1, `${name} sent it once`);
+  }
+});
+
+test("a wait of a minute or less is still slept out and retried", async () => {
+  const { client, waits } = scripted(rest, [limited("60"), ok({ items: [] })]);
+  assert.deepEqual(await client.tenantRequest(TENANT, "/common/v1/alerts"), { items: [] });
+  assert.deepEqual(waits, [60_000]);
+  const graph = scripted(fusion, [limited(httpDateIn(45)), ok({ data: { tenant: { id: TENANT } } })]);
+  await graph.client.query(TENANT, "query { tenant { id } }");
+  assert.equal(graph.waits.length, 1);
+  assert.ok(graph.waits[0] > 44_000 && graph.waits[0] <= 46_000, `waited ${graph.waits[0]} ms`);
+});
+
+test("a 429 on every attempt ends in a rate-limit error, without a last pointless wait", async () => {
+  for (const [name, make, call, sleeps] of [
+    ["REST", rest, (c) => c.tenantRequest(TENANT, "/common/v1/alerts"), [2000, 2000]],
+    ["Fusion", fusion, (c) => c.query(TENANT, "query { tenant { id } }"), [2000, 2000]],
+  ]) {
+    const { client, waits, calls } = scripted(make, [limited("2")]);
+    const err = await call(client).then(() => null, (e) => e);
+    assert.ok(err instanceof SophosRateLimitError, `${name}: ${err}`);
+    assert.doesNotMatch(err.message, /failed after retries/);
+    assert.equal(calls(), 3, `${name}: the first try and two retries`);
+    assert.deepEqual(waits, sleeps, `${name} sleeps between tries only`);
+  }
 });

@@ -22,7 +22,7 @@ import { IdentityService } from "./services/identity.js";
 
 export * from "./config.js";
 export * from "./logger.js";
-export { buildUrl, formEncode, defaultFetch, refuseRedirect, SophosRedirectError, type FetchLike } from "./http.js";
+export { buildUrl, formEncode, defaultFetch, refuseRedirect, SophosRedirectError, SophosRateLimitError, MAX_RATE_LIMIT_WAIT_MS, rateLimitMessage, type FetchLike } from "./http.js";
 import type { FetchLike } from "./http.js";
 export * from "./auth/token-manager.js";
 export * from "./client/tenant-resolver.js";

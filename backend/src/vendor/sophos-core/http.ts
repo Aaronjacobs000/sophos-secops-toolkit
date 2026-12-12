@@ -38,6 +38,39 @@ export class SophosRedirectError extends Error {
   }
 }
 
+/**
+ * Longest a client sleeps on a 429 before trying again. A Retry-After past it
+ * throws SophosRateLimitError at once: sleeping it out would hold the caller,
+ * and whatever is queued behind the caller, for that long. (SecOps Toolkit
+ * local modification, 13/12/2026.)
+ */
+export const MAX_RATE_LIMIT_WAIT_MS = 60_000;
+
+/**
+ * Sophos answered 429 and asked for a longer wait than the clients sit out,
+ * or answered 429 on every attempt, or SecOps Toolkit's transport is holding
+ * this kind of call after one. The clients never retry it; the caller decides
+ * when to try again. retryAfterMs is the wait Sophos asked for (or the wait
+ * left), null when it named none. (SecOps Toolkit local modification,
+ * 13/12/2026.)
+ */
+export class SophosRateLimitError extends Error {
+  readonly status = 429;
+  constructor(
+    message: string,
+    readonly retryAfterMs: number | null = null
+  ) {
+    super(message);
+    this.name = "SophosRateLimitError";
+  }
+}
+
+/** The message for a 429 the clients hand back. */
+export function rateLimitMessage(retryAfterMs: number | null): string {
+  const wait = retryAfterMs === null ? "" : ` and asked to wait ${Math.ceil(retryAfterMs / 1000)} s`;
+  return `Sophos rate-limited the request (HTTP 429)${wait}. It was not sent again.`;
+}
+
 /** Throws SophosRedirectError when the answer is a redirect. */
 export function refuseRedirect(response: globalThis.Response, url: string): void {
   if (response.status < 300 || response.status > 399) return;
