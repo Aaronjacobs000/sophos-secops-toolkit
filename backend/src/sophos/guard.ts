@@ -593,7 +593,8 @@ export function createGuardedFetch(options: GuardOptions): FetchLike {
       }
       throw err;
     }
-    if (response.status === 429) {
+    // A 429 from the DB-IP host says nothing about the Sophos limit, so it pauses nothing.
+    if (response.status === 429 && sophos) {
       // Seconds or an HTTP date; Number() read a date as NaN, so the pause fell back to 30 s.
       const waitMs = retryAfterMs(response.headers.get("Retry-After"));
       options.limiter.backoff(waitMs === null ? null : waitMs / 1000);

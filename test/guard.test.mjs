@@ -91,6 +91,14 @@ test("a 429 with a Retry-After date pauses the limiter until that date", async (
   assert.ok(pausedFor >= 88_000 && pausedFor <= 93_000, `paused ${pausedFor} ms, not the 30 s default`);
 });
 
+test("a 429 from the GeoIP download host does not pause the Sophos credential", async () => {
+  const limiter = new RateLimiter();
+  const f = createGuardedFetch({ limiter, allowDownloads: () => true, baseFetch: async () => new Response("", { status: 429, headers: { "Retry-After": "600" } }) });
+  const response = await f("https://download.db-ip.com/free/dbip-city-lite-2026-12.mmdb.gz");
+  assert.equal(response.status, 429, "the download sees the answer and reports it");
+  assert.equal(limiter.stats().pausedFor, 0, "cases, detections and searches keep going");
+});
+
 // ------------------------------------------------------------------ Search GraphQL mutations
 
 const searchBody = (query, variables = { input: { text: "from auth earliest=-1h | aggregate count" } }, extra = {}) => ({ method: "POST", body: JSON.stringify({ query, variables, ...extra }) });
